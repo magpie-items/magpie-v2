@@ -11,22 +11,26 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use magpie_v2::benchmark::{print_benchmark_table, run_synthetic_benchmark};
-use magpie_v2::cdp::blocker::spawn_rate_limit_monitor;
+use magpie_v2::cdp::blocker::spawn_rate_limit_monitor_for_hosts;
 use magpie_v2::cdp::client::{CdpClient, ChromeProcess};
 use magpie_v2::cdp::direct_session::{run_doctor_capture, DirectSessionEngine};
 use magpie_v2::cdp::executor::{run_doctor, CdpExecutionEngine};
 use magpie_v2::cdp::probes::probe_fingerprint;
 use magpie_v2::cdp::tab_pool::WarmTabPool;
 use magpie_v2::cdp::ExecutionEngine;
-use magpie_v2::config::{AppConfig, ExecutionMode};
+use magpie_v2::config::{
+    read_secure_token_file, resolve_env_mcp_token, resolve_env_ui_token, resolve_mcp_token_path,
+    resolve_ui_token_path, write_secure_token_file, AppConfig, ExecutionMode,
+};
 use magpie_v2::engine::Orchestrator;
 use magpie_v2::feed::batch::DiscoveryClient;
 use magpie_v2::feed::webhook_rx::{webhook_router, WebhookRxState};
-use magpie_v2::feed::{run_feed_with_sync, FeedMessage};
+use magpie_v2::feed::{run_feed_with_sync_and_fatal, FeedMessage};
 use magpie_v2::markets::{extract_listing_id, TOOL_VERSION};
+use magpie_v2::mcp::run_mcp_stdio_bridge;
 use magpie_v2::rules::CompiledEngine;
 use magpie_v2::store::Store;
-use magpie_v2::ui::ui_router_with_port;
+use magpie_v2::ui::ui_router_with_tokens;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -86,11 +90,40 @@ struct Cli {
     /// Number of events per mode in `--benchmark` (capped at 20 for TurboAutoPay daily count ceiling).
     #[arg(long, default_value_t = 20)]
     iterations: usize,
+
+    /// Run as a loopback-only MCP stdio bridge forwarding JSON-RPC 2.0 stdin/stdout to a running daemon's `POST /mcp`.
+    #[arg(long)]
+    mcp_stdio: bool,
+
+    /// Optional loopback MCP endpoint URL override for `--mcp-stdio` (defaults to `http://{ui.bind_host}:{ui.port}/mcp`).
+    #[arg(long, value_name = "URL")]
+    mcp_url: Option<String>,
+}
+
+/// Removes an owned token file on clean exit ONLY if its contents still match our token (R2-P2-10).
+struct TokenFileGuard {
+    path: PathBuf,
+    expected_token: String,
+}
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_file() {
+                if let Ok(contents) = std::fs::read(&self.path) {
+                    if contents == self.expected_token.as_bytes() {
+                        let _ = std::fs::remove_file(&self.path);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("magpie_v2=info")),
@@ -98,6 +131,43 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    if cli.mcp_stdio {
+        let env_token = resolve_env_mcp_token().context("invalid MAGPIE_MCP_TOKEN")?;
+        let (mcp_url, token) = if let (Some(url), Some(tok)) = (cli.mcp_url.clone(), env_token.clone()) {
+            (url, tok)
+        } else {
+            let config = AppConfig::load_from_path(&cli.config)
+                .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
+            if !config.ui.mcp_enabled {
+                bail!("ui.mcp_enabled is false in {}", cli.config.display());
+            }
+            let url = cli.mcp_url.unwrap_or_else(|| {
+                let host = if config.ui.bind_host.contains(':')
+                    && !config.ui.bind_host.starts_with('[')
+                {
+                    format!("[{}]", config.ui.bind_host)
+                } else {
+                    config.ui.bind_host.clone()
+                };
+                format!("http://{host}:{}/mcp", config.ui.port)
+            });
+            let tok = match env_token {
+                Some(t) => t,
+                None => {
+                    let token_path = resolve_mcp_token_path(&config);
+                    read_secure_token_file(&token_path).with_context(|| {
+                        format!(
+                            "failed to read scoped MCP token from {} (is the magpie-v2 daemon running?)",
+                            token_path.display()
+                        )
+                    })?
+                }
+            };
+            (url, tok)
+        };
+        return run_mcp_stdio_bridge(&mcp_url, &token).await;
+    }
 
     if cli.benchmark {
         let fast_hold = run_synthetic_benchmark(ExecutionMode::FastHold, cli.iterations).await?;
@@ -148,6 +218,16 @@ async fn main() -> Result<()> {
             config.feed.enable_reselling_export, config.feed.reselling_import_path
         );
         println!("  ui bind      : http://{}:{}", config.ui.bind_host, config.ui.port);
+        println!(
+            "  local api    : token_file={}",
+            resolve_ui_token_path(&config).display()
+        );
+        println!(
+            "  local mcp    : enabled={}, allow_turbo_arm={}, mcp_token_file={}",
+            config.ui.mcp_enabled,
+            config.ui.mcp_allow_turbo_arm,
+            resolve_mcp_token_path(&config).display()
+        );
         return Ok(());
     }
 
@@ -192,9 +272,12 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let store = Store::open(&config.storage.db_path)?;
+    // Atomically acquire exclusive OS-enforced DB runtime lock AND verify opened DB inode
+    // BEFORE startup recovery so symlinks/hardlinks/swaps cannot mutate an active `pay_claimed` (R2-P1-05).
+    let (store, _db_lock) = Store::open_locked(&config.storage.db_path)
+        .context("failed to acquire exclusive Magpie v2 runtime lock; stop any running instance first")?;
 
-    // Startup crash recovery: move any leftover `pay_claimed` rows to `unknown_reconcile`
+    // Startup crash recovery: move leftover `pay_claimed` -> `unknown_reconcile` and release abandoned pre-claim reservations
     let recovered = store.recover_incomplete_pay_claims()?;
     if recovered > 0 {
         tracing::warn!(
@@ -247,10 +330,11 @@ async fn main() -> Result<()> {
             }
         }
         if let Some(pass) = &report.pass {
-            store.record_doctor_pass(pass)?;
+            let doctor_key = config.doctor_profile_key();
+            store.record_doctor_pass_for_profile(&doctor_key, pass)?;
             println!(
-                "Saved doctor proof: hold_passed={}, pay_passed={}, labels_hash={}, probe={}",
-                pass.hold_passed, pass.pay_passed, pass.labels_hash, pass.probe_fingerprint
+                "Saved doctor proof [profile={}, key={}]: hold_passed={}, pay_passed={}, labels_hash={}, probe={}",
+                active_profile, doctor_key, pass.hold_passed, pass.pay_passed, pass.labels_hash, pass.probe_fingerprint
             );
         }
         if !cli.close {
@@ -374,9 +458,20 @@ async fn main() -> Result<()> {
         }
     });
 
+    let allowed_rl_hosts: Vec<String> = orch
+        .registry
+        .profiles()
+        .iter()
+        .filter_map(|p| {
+            url::Url::parse(&p.origin)
+                .ok()
+                .and_then(|u| u.host_str().map(String::from))
+        })
+        .collect();
     let orch_rl = Arc::clone(&orch);
-    let _rl_monitor = spawn_rate_limit_monitor(
+    let _rl_monitor = spawn_rate_limit_monitor_for_hosts(
         cdp.clone(),
+        allowed_rl_hosts,
         Arc::new(move |hit| {
             let reason = if hit.envoy_rate_limited {
                 "x-envoy-ratelimited"
@@ -390,8 +485,8 @@ async fn main() -> Result<()> {
     let (feed_tx, mut feed_rx) = tokio::sync::mpsc::channel::<FeedMessage>(512);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Periodically reap expired FastHold auto-reserve tabs when hold_ttl_seconds > 0
-    if config.purchase.hold_ttl_seconds > 0 {
+    // Periodically reap expired FastHold auto-reserve tabs (always spawned so live limit updates take effect)
+    {
         let orch_reap = Arc::clone(&orch);
         let mut shut_reap = shutdown_rx.clone();
         tokio::spawn(async move {
@@ -439,21 +534,60 @@ async fn main() -> Result<()> {
         });
     }
 
+    let env_ui_token = resolve_env_ui_token().context("invalid MAGPIE_UI_TOKEN")?;
+    let env_mcp_token = resolve_env_mcp_token().context("invalid MAGPIE_MCP_TOKEN")?;
     let ui_addr = format!("{}:{}", config.ui.bind_host, config.ui.port);
     let ui_listener = TcpListener::bind(&ui_addr).await?;
-    let (ui_app, _ui_token) = ui_router_with_port(Arc::clone(&orch), Some(config.ui.port));
-    tracing::info!(url = %format!("http://{ui_addr}"), "Control UI listening (per-process token enforced)");
+    let (ui_app, ui_token, mcp_token) = ui_router_with_tokens(
+        Arc::clone(&orch),
+        Some(config.ui.port),
+        env_ui_token,
+        env_mcp_token,
+    );
+    let ui_token_path = resolve_ui_token_path(&config);
+    write_secure_token_file(&ui_token_path, &ui_token)
+        .with_context(|| format!("failed to write 0600 UI token file {}", ui_token_path.display()))?;
+    let _ui_token_guard = TokenFileGuard {
+        path: ui_token_path.clone(),
+        expected_token: ui_token,
+    };
+    let mcp_token_path = resolve_mcp_token_path(&config);
+    let _mcp_token_guard = if config.ui.mcp_enabled {
+        write_secure_token_file(&mcp_token_path, &mcp_token).with_context(|| {
+            format!(
+                "failed to write 0600 MCP token file {}",
+                mcp_token_path.display()
+            )
+        })?;
+        Some(TokenFileGuard {
+            path: mcp_token_path.clone(),
+            expected_token: mcp_token,
+        })
+    } else {
+        None
+    };
+    tracing::info!(
+        url = %format!("http://{ui_addr}"),
+        mcp_enabled = config.ui.mcp_enabled,
+        ui_token_file = %ui_token_path.display(),
+        mcp_token_file = %mcp_token_path.display(),
+        "Control UI, Local API, and MCP listening (loopback-only, separate 0600 credentials)"
+    );
     tokio::spawn(async move {
         let _ = axum::serve(ui_listener, ui_app).await;
     });
 
-    // P1 #6: Keep a feed_tx handle alive so if the feed task exits on 401/403, the main loop,
-    // Control UI, and Chrome STAY OPEN (preserving held checkouts & open bank 3DS pages!).
+    // Direct synchronous fatal-error callback so AuthFailed / AccountFingerprintMismatch
+    // immediately disarms even when `feed_tx` is completely full during PromptedPay waits (R2-P1-02).
     let _feed_tx_keepalive = feed_tx.clone();
+    let orch_fatal = Arc::clone(&orch);
+    let on_fatal: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |err| {
+        orch_fatal.record_auth_error(err);
+    });
 
     let initial_cursors = store.get_cursors().unwrap_or_default();
     let feed_cfg = config.feed.clone();
-    tokio::spawn(run_feed_with_sync(
+    tokio::spawn(run_feed_with_sync_and_fatal(
         feed_cfg.base_url,
         feed_cfg.bearer_token,
         feed_cfg.sse_path,
@@ -466,6 +600,7 @@ async fn main() -> Result<()> {
         feed_cfg.long_poll_seconds,
         feed_cfg.discovery_refresh_seconds,
         feed_tx,
+        Some(on_fatal),
         shutdown_rx.clone(),
     ));
 
@@ -492,21 +627,33 @@ async fn main() -> Result<()> {
             }
             maybe_msg = feed_rx.recv(), if feed_channel_open => {
                 match maybe_msg {
-                    Some(msg @ FeedMessage::Event(_)) => {
-                        // Zero-DB snapshot of (mode, arm_epoch) pinned into the execution task
+                    Some(FeedMessage::Event(ev)) => {
+                        // Zero-DB snapshot of (mode, arm_epoch) pinned into the execution task.
+                        // Track durable persistence on BOTH concurrent and serial paths (P2-06 / R2-P2-04).
                         let (mode, epoch) = orch.current_mode_and_epoch();
+                        let sid = ev.search_id.clone();
+                        let seq = orch.begin_search_event(&sid);
                         if matches!(mode, ExecutionMode::OpenInstant | ExecutionMode::FastHold) {
                             let orch_c = Arc::clone(&orch);
                             let sem_c = Arc::clone(&multi_tab_sem);
                             tokio::spawn(async move {
                                 let _permit = sem_c.acquire_owned().await;
-                                orch_c
-                                    .handle_feed_message_with_mode(msg, Some((mode, epoch)))
+                                let durable_ok = orch_c
+                                    .handle_feed_message_with_mode(
+                                        FeedMessage::Event(ev),
+                                        Some((mode, epoch)),
+                                    )
                                     .await;
+                                orch_c.finish_search_event(&sid, seq, durable_ok);
                             });
                         } else {
-                            orch.handle_feed_message_with_mode(msg, Some((mode, epoch)))
+                            let durable_ok = orch
+                                .handle_feed_message_with_mode(
+                                    FeedMessage::Event(ev),
+                                    Some((mode, epoch)),
+                                )
                                 .await;
+                            orch.finish_search_event(&sid, seq, durable_ok);
                         }
                     }
                     Some(msg) => orch.handle_feed_message(msg).await,

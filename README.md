@@ -25,6 +25,7 @@ Independent open-source Rust purchasing companion for Vinted feeds (`https://git
   5. **3DS Confirmation UX:** Configurable `browser.three_ds_action` (`focus_tab` / `new_window`), Web Audio chime in the Control UI, automatic disarm + unsettled-payment lock, and detached Chrome lifecycle so 3DS windows stay open.
   6. **7-Day Telemetry Summary Bar:** Live 7-day `FastHold` / `Pay` counts, p50 checkout/pay ms, spend vs daily cap, and per-market `doctor` proof pills.
   7. **Copy-Only Saved Replies & Local Order Export:** Local copy-only reply templates (never auto-sent) plus JSON/CSV local order export and optional HTTPS push to Vinotify Reselling V3.
+  8. **Local Control HTTP API & Local MCP Server (`POST /mcp` + `--mcp-stdio`):** Control Magpie v2 from scripts or local AI agents (Claude Code, Codex, Cursor) strictly over loopback with owner-only `0600` bearer token authentication, live runtime limit tuning (`POST /api/limits`), and fail-closed prompt-injection boundaries.
 
 ## Fail-Closed Safety Invariants
 
@@ -62,6 +63,44 @@ export MAGPIE_FEED_TOKEN="your-vinotify-integration-token"
 # Start companion and open local Control Console at http://127.0.0.1:43121
 ./target/release/magpie-v2 --config config.json --profile uk-main
 ```
+
+## Local HTTP API & MCP Control
+
+When running, `magpie-v2` exposes both a loopback HTTP API and a Streamable HTTP MCP server on `http://127.0.0.1:43121` with **strictly separated credentials**:
+
+- **Authentication & Credential Isolation:**
+  - **Human Control UI & HTTP API (`/api/*`):** Requires the human UI token (`Authorization: Bearer <UI_TOKEN>` or `X-Magpie-UI-Token: <UI_TOKEN>`). Written atomically at startup to an owner-only (`0600`) file (`.magpie-v2-api.token` beside `storage.db_path`, or `ui.token_file`, or set via `MAGPIE_UI_TOKEN`). Unauthenticated `GET /` HTML never embeds any token; paste the token into the console unlock bar (stored in `sessionStorage` only).
+  - **Scoped MCP Endpoint (`POST /mcp`):** Requires a separate scoped MCP token (`Authorization: Bearer <MCP_TOKEN>` or `X-Magpie-MCP-Token: <MCP_TOKEN>`). Written atomically to `.magpie-v2-mcp.token` (`0600`, or `ui.mcp_token_file`, or `MAGPIE_MCP_TOKEN`). An MCP token is strictly rejected (`403 Forbidden`) on every `/api/*` endpoint.
+  - Both endpoints enforce strict loopback `Host`, loopback `Origin` (when present), and a 256 KiB body limit.
+- **Key HTTP API endpoints (human UI token):**
+  - `GET /api/status`, `GET /api/config/public`, `GET /api/holds`, `GET /api/unsettled`, `GET /api/limits`, `GET /api/telemetry/7d`, `GET /api/latency`, `GET /api/attempts`, `GET /api/events?token=<UI_TOKEN>`, `GET /api/orders/export?format=json|csv`
+  - `POST /api/arm`, `POST /api/disarm`, `POST /api/mode`, `POST /api/panic`, `POST /api/panic/clear`, `POST /api/cooldown/clear`, `POST /api/limits`, `POST /api/holds/{attempt_id}/focus`, `POST /api/holds/{attempt_id}/release`
+  - Human-UI-only financial endpoints (never exposed via MCP and unreachable with an MCP token): `POST /api/approve/{attempt_id}`, `POST /api/reconcile/{attempt_id}`, `POST /api/orders/push-reselling`
+- **Direct `curl` example:**
+
+```bash
+UI_TOKEN="$(cat ./.magpie-v2-api.token)"
+curl -sS -H "Authorization: Bearer ${UI_TOKEN}" http://127.0.0.1:43121/api/status
+curl -sS -X POST -H "Authorization: Bearer ${UI_TOKEN}" -H "Content-Type: application/json" \
+  -d '{"max_item_price_minor": 3500, "max_active_holds": 4}' \
+  http://127.0.0.1:43121/api/limits
+```
+
+- **MCP via `--mcp-stdio` (Claude Code / Codex / Cursor):** Reads the scoped MCP token from `MAGPIE_MCP_TOKEN` or `.magpie-v2-mcp.token`:
+
+```json
+{
+  "mcpServers": {
+    "magpie-v2": {
+      "command": "/path/to/magpie-v2",
+      "args": ["--config", "/path/to/config.json", "--mcp-stdio"]
+    }
+  }
+}
+```
+
+- **MCP via Streamable HTTP (`POST http://127.0.0.1:43121/mcp`):** Supports MCP `2025-06-18` and `2024-11-05` (`initialize`, `tools/list`, `tools/call`, `ping`) with `Authorization: Bearer <MCP_TOKEN>`.
+- **Fail-closed MCP boundaries:** `ui.mcp_allow_turbo_arm` defaults to `false` (blocking MCP from arming `turbo_auto_pay`), `magpie_update_limits` can tighten limits or restore up to `config.json` baseline but never exceed `config.json`, and PromptedPay approval, payment reconciliation, and Reselling V3 export are excluded from MCP and blocked by credential scoping.
 
 ## Verification
 

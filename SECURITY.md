@@ -9,9 +9,21 @@ Magpie v2 is designed around a **fail-closed, 100% local-only** security archite
 - **100% local execution:** Magpie runs entirely on the user's local machine.
 - **Zero telemetry and no phone-home:** Magpie does not send analytics, crash reports, heartbeat pings, or usage data to any remote server.
 - **Loopback-only bindings:** All local listeners and browser control connections are strictly restricted to loopback (`127.0.0.1`):
-  - Local Control UI: `127.0.0.1:43121`
+  - Local Control UI, HTTP API & MCP (`POST /mcp`): `127.0.0.1:43121`
   - Local webhook receiver: `127.0.0.1:43122`
   - Chrome DevTools Protocol (CDP): `127.0.0.1:9222+`
+
+### Local API & MCP Safety Boundaries
+
+- **Separate scoped `0600` credentials & DNS-rebinding/CSRF protection:** Human Control UI / HTTP API endpoints (`/api/*`) and the local MCP server (`POST /mcp`) use **separate** 256-bit credentials (`.magpie-v2-api.token` vs `.magpie-v2-mcp.token`). An MCP token is rejected (`403 Forbidden`) on all `/api/*` endpoints. Unauthenticated `GET /` HTML never embeds any secret token. Every request enforces strict loopback `Host`, loopback `Origin` (when present), a 256 KiB body cap, and constant-time token comparison. Token files refuse symlinks and sensitive path collisions, are created atomically with `0600` permissions, and are deleted on clean exit only if their contents still match.
+- **Exclusive DB runtime lock & `synchronous=FULL` ledger durability:** Startup acquires an exclusive OS-level lock (`<db_path>.lock`) before crash recovery so a second invocation cannot mutate an active `pay_claimed` attempt. SQLite runs in WAL mode with `PRAGMA synchronous = FULL` for power-loss durability.
+- **Profile-verified Chrome attachment & doctor proof binding:** Attaching to an existing Chrome debugger verifies `<user_data_dir>/DevToolsActivePort` matches the active debugger session, and `doctor` proofs are bound per `(profile, market)`.
+- **Prompt-injection & financial-action isolation for MCP:**
+  - Human-only financial operations (`POST /api/approve/{attempt_id}`, `POST /api/reconcile/{attempt_id}`, and `POST /api/orders/push-reselling`) are excluded from MCP AND blocked at HTTP authorization for MCP tokens.
+  - `ui.mcp_allow_turbo_arm` defaults to `false`, preventing MCP clients from selecting or arming `turbo_auto_pay` unless explicitly opted in alongside `purchase.enable_auto_submit = true` and the `"PAY"` confirmation phrase.
+  - `magpie_update_limits` can tighten safety caps or restore them up to the startup `config.json` baseline (while disarmed and with 0 unsettled payments), and can **never** raise limits above the startup `config.json` baseline.
+  - Listing titles, URLs, and seller strings returned via MCP are stripped of control and Unicode bidirectional override characters and paired with an explicit untrusted-data notice.
+  - The `--mcp-stdio` bridge enforces loopback-only `http://` URLs with explicit port and `/mcp` path, disables HTTP redirects and proxy environment overrides, sends `MCP-Protocol-Version`, and caps stdin frames at 256 KiB.
 
 ### Configuration & Browser Data Protection
 

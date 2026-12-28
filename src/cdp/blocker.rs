@@ -10,6 +10,7 @@
 use crate::cdp::client::{CdpClient, CdpError};
 use serde_json::json;
 use std::sync::Arc;
+use url::Url;
 
 /// Host-scoped Vinted CDN static media/font patterns + explicit analytics/tracking hosts.
 /// NEVER blocks global `*.png`/`*.jpg`/`*.svg`/`*.woff*` (preserves DataDome, reCAPTCHA, 3DS, Stripe/Adyen).
@@ -83,11 +84,35 @@ pub struct RateLimitHit {
     pub retry_after_secs: u64,
 }
 
+fn url_matches_marketplace_hosts(url: &str, allowed_hosts: Option<&[String]>) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    if let Some(allowed) = allowed_hosts {
+        if !allowed.is_empty() {
+            return allowed.iter().any(|allowed_host| {
+                let ah = allowed_host.to_ascii_lowercase();
+                host == ah || host.ends_with(&format!(".{ah}"))
+            });
+        }
+    }
+    host.split('.').any(|label| label == "vinted")
+}
+
 /// Inspects a CDP `Network.responseReceived` event payload for Vinted HTTP `429`
-/// or `x-envoy-ratelimited` headers.
-pub fn detect_rate_limit(params: &serde_json::Value) -> Option<RateLimitHit> {
+/// or `x-envoy-ratelimited` headers scoped to configured marketplace hosts.
+pub fn detect_rate_limit_for_hosts(
+    params: &serde_json::Value,
+    allowed_hosts: Option<&[String]>,
+) -> Option<RateLimitHit> {
     let resp = params.get("response")?;
     let url = resp.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    if !url_matches_marketplace_hosts(url, allowed_hosts) {
+        return None;
+    }
     let status = resp.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
     let headers = resp.get("headers").and_then(|v| v.as_object());
 
@@ -128,17 +153,32 @@ pub fn detect_rate_limit(params: &serde_json::Value) -> Option<RateLimitHit> {
     }
 }
 
+/// Inspects a CDP `Network.responseReceived` event payload for Vinted HTTP `429`
+/// or `x-envoy-ratelimited` headers (Vinted hosts only).
+pub fn detect_rate_limit(params: &serde_json::Value) -> Option<RateLimitHit> {
+    detect_rate_limit_for_hosts(params, None)
+}
+
 pub fn spawn_rate_limit_monitor(
     cdp: CdpClient,
     on_hit: Arc<dyn Fn(RateLimitHit) + Send + Sync>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_rate_limit_monitor_for_hosts(cdp, Vec::new(), on_hit)
+}
+
+pub fn spawn_rate_limit_monitor_for_hosts(
+    cdp: CdpClient,
+    allowed_hosts: Vec<String>,
+    on_hit: Arc<dyn Fn(RateLimitHit) + Send + Sync>,
+) -> tokio::task::JoinHandle<()> {
     let mut rx = cdp.subscribe_events();
+    let hosts = (!allowed_hosts.is_empty()).then_some(allowed_hosts);
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
                     if ev.method == "Network.responseReceived" {
-                        if let Some(hit) = detect_rate_limit(&ev.params) {
+                        if let Some(hit) = detect_rate_limit_for_hosts(&ev.params, hosts.as_deref()) {
                             tracing::warn!(
                                 status = hit.status,
                                 envoy = hit.envoy_rate_limited,
@@ -202,5 +242,27 @@ mod tests {
             }
         });
         assert!(detect_rate_limit(&ok).is_none());
+
+        // Unrelated third-party 429 must NOT trigger marketplace cooldown
+        let third_party = json!({
+            "response": {
+                "url": "https://cdn.example.com/widget",
+                "status": 429,
+                "headers": { "Retry-After": "60" }
+            }
+        });
+        assert!(detect_rate_limit(&third_party).is_none());
+
+        // Explicit host allowlist filters out unconfigured Vinted markets too
+        let fr_429 = json!({
+            "response": {
+                "url": "https://www.vinted.fr/api/v2/items/123",
+                "status": 429,
+                "headers": {}
+            }
+        });
+        let uk_only = vec!["www.vinted.co.uk".to_string()];
+        assert!(detect_rate_limit_for_hosts(&fr_429, Some(&uk_only)).is_none());
+        assert!(detect_rate_limit_for_hosts(&p429, Some(&uk_only)).is_some());
     }
 }

@@ -20,6 +20,7 @@ use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::tungstenite::Message;
+use url::Url;
 
 #[derive(Debug, Error)]
 pub enum CdpError {
@@ -467,6 +468,7 @@ fn detect_chrome_binary(configured: Option<&str>) -> Option<String> {
 
 async fn fetch_debugger_ws_url(port: u16) -> Result<String, CdpError> {
     let http = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|e| CdpError::Connect(e.to_string()))?;
@@ -485,10 +487,198 @@ async fn fetch_debugger_ws_url(port: u16) -> Result<String, CdpError> {
         .ok_or_else(|| CdpError::Decode("missing webSocketDebuggerUrl".to_string()))
 }
 
+fn is_valid_devtools_browser_path(path: &str) -> bool {
+    let Some(guid) = path.strip_prefix("/devtools/browser/") else {
+        return false;
+    };
+    !guid.is_empty()
+        && guid.len() <= 128
+        && guid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn validate_loopback_debugger_ws_url(ws_url: &str, expected_port: u16) -> Result<String, CdpError> {
+    if ws_url.contains("..") || ws_url.contains('%') {
+        return Err(CdpError::Connect(format!(
+            "refusing untrusted Chrome debugger URL on 127.0.0.1:{expected_port}"
+        )));
+    }
+    let parsed = Url::parse(ws_url).map_err(|_| {
+        CdpError::Connect(format!(
+            "refusing invalid Chrome debugger URL on 127.0.0.1:{expected_port}"
+        ))
+    })?;
+    let host_is_loopback = parsed
+        .host_str()
+        .map(|h| {
+            let unbracketed = h.trim_start_matches('[').trim_end_matches(']');
+            unbracketed.eq_ignore_ascii_case("localhost")
+                || unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let path = parsed.path();
+    let valid = parsed.scheme() == "ws"
+        && host_is_loopback
+        && parsed.port() == Some(expected_port)
+        && is_valid_devtools_browser_path(path)
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none();
+    if !valid {
+        return Err(CdpError::Connect(format!(
+            "refusing untrusted Chrome debugger URL on 127.0.0.1:{expected_port}"
+        )));
+    }
+    Ok(path.to_string())
+}
+
+/// Strips trailing `/` and `/.` components so POSIX `lstat()` (`symlink_metadata`) checks
+/// the directory entry itself rather than dereferencing a symlinked directory (R2-P1-07).
+fn strip_trailing_dir_dot_and_slashes(dir: &Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for comp in dir.components() {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn ensure_non_symlink_dir(dir: &Path, context_label: &str) -> Result<std::path::PathBuf, CdpError> {
+    let normalized = strip_trailing_dir_dot_and_slashes(dir);
+    let dir_meta = std::fs::symlink_metadata(&normalized).map_err(|e| {
+        CdpError::Connect(format!(
+            "{context_label}: profile dir {} unavailable ({e})",
+            dir.display()
+        ))
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(CdpError::Connect(format!(
+            "{context_label}: profile dir {} must be a regular non-symlink directory",
+            dir.display()
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Verifies that an already-running Chrome instance on `cfg.debug_port` actually owns
+/// `cfg.user_data_dir` by matching a non-symlink regular `<user_data_dir>/DevToolsActivePort`
+/// AND strictly verifying the WebSocket URL's scheme, loopback host, exact port, and GUID path (R2-P1-07).
+pub fn verify_existing_chrome_profile(cfg: &BrowserConfig, ws_url: &str) -> Result<(), CdpError> {
+    let profile_dir = ensure_non_symlink_dir(
+        &cfg.user_data_dir,
+        &format!("refusing to attach to existing Chrome on 127.0.0.1:{}", cfg.debug_port),
+    )?;
+    let port_file = profile_dir.join("DevToolsActivePort");
+    let file_meta = std::fs::symlink_metadata(&port_file).map_err(|_| {
+        CdpError::Connect(format!(
+            "refusing to attach to existing Chrome on 127.0.0.1:{}: {} missing (profile mismatch)",
+            cfg.debug_port,
+            port_file.display()
+        ))
+    })?;
+    if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
+        return Err(CdpError::Connect(format!(
+            "refusing to attach to existing Chrome on 127.0.0.1:{}: {} must be a regular non-symlink file",
+            cfg.debug_port,
+            port_file.display()
+        )));
+    }
+    let content = std::fs::read_to_string(&port_file).map_err(|_| {
+        CdpError::Connect(format!(
+            "refusing to attach to existing Chrome on 127.0.0.1:{}: {} unreadable",
+            cfg.debug_port,
+            port_file.display()
+        ))
+    })?;
+    let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+    let file_port = lines.next().unwrap_or("");
+    let file_ws_path = lines.next().unwrap_or("");
+    let parsed_path = validate_loopback_debugger_ws_url(ws_url, cfg.debug_port)?;
+    if file_port != cfg.debug_port.to_string()
+        || !is_valid_devtools_browser_path(file_ws_path)
+        || parsed_path != file_ws_path
+    {
+        return Err(CdpError::Connect(format!(
+            "refusing to attach to existing Chrome on 127.0.0.1:{}: DevToolsActivePort in {} does not match debugger session",
+            cfg.debug_port,
+            cfg.user_data_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn write_verified_active_port_file(
+    user_data_dir: &Path,
+    port_file: &Path,
+    port: u16,
+    ws_path: &str,
+) -> Result<(), CdpError> {
+    let normalized_dir = ensure_non_symlink_dir(
+        user_data_dir,
+        "refusing to persist DevToolsActivePort",
+    )
+    .map_err(|e| CdpError::Launch(e.to_string()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(port_file) {
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+            return Err(CdpError::Launch(format!(
+                "refusing to overwrite non-regular {}",
+                port_file.display()
+            )));
+        }
+    }
+    let tmp_path = normalized_dir.join(format!(".DevToolsActivePort-{}.tmp", uuid::Uuid::new_v4()));
+    let body = format!("{port}\n{ws_path}\n");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| CdpError::Launch(format!("create {}: {e}", tmp_path.display())))?;
+        if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CdpError::Launch(format!("write {}: {e}", tmp_path.display())));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| CdpError::Launch(format!("create {}: {e}", tmp_path.display())))?;
+        if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CdpError::Launch(format!("write {}: {e}", tmp_path.display())));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, port_file) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CdpError::Launch(format!(
+            "persist {}: {e}",
+            port_file.display()
+        )));
+    }
+    Ok(())
+}
+
 impl ChromeProcess {
     pub async fn connect_or_launch(cfg: &BrowserConfig) -> Result<Self, CdpError> {
         if let Ok(ws_url) = fetch_debugger_ws_url(cfg.debug_port).await {
-            tracing::info!(port = cfg.debug_port, "connected to existing loopback Chrome");
+            verify_existing_chrome_profile(cfg, &ws_url)?;
+            tracing::info!(
+                port = cfg.debug_port,
+                user_data_dir = %cfg.user_data_dir.display(),
+                "connected to verified existing loopback Chrome profile"
+            );
             return Ok(Self {
                 child: None,
                 keep_open_on_drop: Arc::new(AtomicBool::new(false)),
@@ -504,10 +694,40 @@ impl ChromeProcess {
             )
         })?;
 
-        let _ = std::fs::create_dir_all(&cfg.user_data_dir);
+        let normalized_user_data_dir = strip_trailing_dir_dot_and_slashes(&cfg.user_data_dir);
+        if let Ok(meta) = std::fs::symlink_metadata(&normalized_user_data_dir) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(CdpError::Launch(format!(
+                    "refusing launch: browser user_data_dir {} must be a regular non-symlink directory",
+                    cfg.user_data_dir.display()
+                )));
+            }
+        }
+        std::fs::create_dir_all(&normalized_user_data_dir).map_err(|e| {
+            CdpError::Launch(format!(
+                "cannot create browser user_data_dir {}: {e}",
+                cfg.user_data_dir.display()
+            ))
+        })?;
+        ensure_non_symlink_dir(&normalized_user_data_dir, "refusing launch")
+            .map_err(|e| CdpError::Launch(e.to_string()))?;
+        // Fail closed if a stale DevToolsActivePort exists and CANNOT be removed before spawn!
+        let port_file = normalized_user_data_dir.join("DevToolsActivePort");
+        match std::fs::remove_file(&port_file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CdpError::Launch(format!(
+                    "refusing launch: cannot remove stale {}: {e}",
+                    port_file.display()
+                )));
+            }
+        }
 
         // Visible window only — NEVER pass --headless!
-        let child = Command::new(&bin)
+        // Pipe stderr so we verify `DevTools listening on ws://...` directly from our own child
+        // (Chromium/Chrome 159 does NOT write DevToolsActivePort for fixed --remote-debugging-port!).
+        let mut child = Command::new(&bin)
             .arg("--remote-debugging-address=127.0.0.1")
             .arg(format!("--remote-debugging-port={}", cfg.debug_port))
             .arg(format!("--user-data-dir={}", cfg.user_data_dir.display()))
@@ -518,26 +738,94 @@ impl ChromeProcess {
             .arg("--window-size=1280,920")
             .arg("about:blank")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| CdpError::Launch(format!("spawn {bin}: {e}")))?;
+
+        let stderr_ws_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        if let Some(stderr) = child.stderr.take() {
+            let slot = Arc::clone(&stderr_ws_url);
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(idx) = line.find("DevTools listening on ") {
+                        let candidate = line[idx + "DevTools listening on ".len()..].trim();
+                        if !candidate.is_empty() {
+                            if let Ok(mut guard) = slot.lock() {
+                                if guard.is_none() {
+                                    *guard = Some(candidate.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let mut last_err = CdpError::Launch("timed out waiting for Chrome DevTools port".to_string());
         for _ in 0..40 {
             tokio::time::sleep(Duration::from_millis(150)).await;
+            if let Ok(Some(status)) = child.try_wait() {
+                last_err = CdpError::Launch(format!(
+                    "Chrome exited prematurely ({status}) before verifying profile {}",
+                    cfg.user_data_dir.display()
+                ));
+                break;
+            }
             match fetch_debugger_ws_url(cfg.debug_port).await {
-                Ok(ws_url) => {
-                    tracing::info!(port = cfg.debug_port, binary = %bin, "launched visible Chrome");
-                    return Ok(Self {
-                        child: Some(child),
-                        keep_open_on_drop: Arc::new(AtomicBool::new(false)),
-                        ws_url,
-                        debug_port: cfg.debug_port,
-                    });
-                }
+                Ok(ws_url) => match validate_loopback_debugger_ws_url(&ws_url, cfg.debug_port) {
+                    Ok(ws_path) => {
+                        let child_stderr_matched = stderr_ws_url
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .is_some_and(|announced| announced == ws_url);
+                        let file_verified = verify_existing_chrome_profile(cfg, &ws_url).is_ok();
+                        // Re-check child is still alive right at verification time
+                        let child_alive = matches!(child.try_wait(), Ok(None));
+                        if child_alive && (child_stderr_matched || file_verified) {
+                            if child_stderr_matched && !file_verified {
+                                // Persist verified DevToolsActivePort fail-closed so subsequent
+                                // safe re-attach works and marker tampering is caught immediately.
+                                if let Err(e) = write_verified_active_port_file(
+                                    &cfg.user_data_dir,
+                                    &port_file,
+                                    cfg.debug_port,
+                                    &ws_path,
+                                ) {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return Err(e);
+                                }
+                            }
+                            tracing::info!(
+                                port = cfg.debug_port,
+                                binary = %bin,
+                                user_data_dir = %cfg.user_data_dir.display(),
+                                verified_via = if child_stderr_matched { "child_stderr" } else { "active_port_file" },
+                                "launched and verified visible Chrome"
+                            );
+                            return Ok(Self {
+                                child: Some(child),
+                                keep_open_on_drop: Arc::new(AtomicBool::new(false)),
+                                ws_url,
+                                debug_port: cfg.debug_port,
+                            });
+                        }
+                        last_err = CdpError::Connect(format!(
+                            "debugger on 127.0.0.1:{} not yet verified as belonging to {}",
+                            cfg.debug_port,
+                            cfg.user_data_dir.display()
+                        ));
+                    }
+                    Err(e) => last_err = e,
+                },
                 Err(e) => last_err = e,
             }
         }
+        let _ = child.kill();
+        let _ = child.wait();
         Err(last_err)
     }
 }

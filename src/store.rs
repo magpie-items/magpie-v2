@@ -7,10 +7,11 @@
 //!   `(market, item_id) WHERE pay_claim_token IS NOT NULL` (cross-search click-once invariant!).
 //! - Global multi-currency daily count cap + per-currency daily spend cap.
 //! - Startup recovery of leftover `pay_claimed` rows to `unknown_reconcile`.
-//! - Non-blocking Tokio execution via `block_in_place` + `PRAGMA synchronous = NORMAL` under WAL.
+//! - Non-blocking Tokio execution via `block_in_place` + `PRAGMA synchronous = FULL` under WAL.
 //! - Vinted `429` / `x-envoy-ratelimited` fail-closed cooldown persistence.
 //! - High-resolution `latency_traces` table + `p50 / p95 / p99` stage histograms.
 
+use crate::config::CAP_MAX_CHECKOUT_TOTAL_MINOR;
 use crate::markets::DoctorPass;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -43,8 +44,113 @@ pub enum StoreError {
     DuplicateItem(String),
     #[error("invalid reconciliation state: {0}")]
     InvalidReconcileState(String),
+    #[error("database locked by another running magpie-v2 instance: {0}")]
+    DatabaseLocked(String),
     #[error("store lock poisoned")]
     LockPoisoned,
+}
+
+/// Exclusive OS-enforced runtime lock held for the lifetime of a daemon or doctor command
+/// so two processes can never run startup recovery or concurrent checkouts against one DB (R2-P1-05).
+/// On Unix, holds an exclusive BSD `flock` on BOTH `<canonical_db>.lock` AND a per-UID 0700
+/// inode-keyed lock (`inode-<dev>-<ino>.lock`, defeating hard links without interfering with
+/// SQLite's macOS/POSIX file locks), pins the DB inode via an unlocked read-only fd, and verifies
+/// `(dev, ino)` inside `open_store()` to defeat lock-to-open TOCTOU swaps.
+pub struct DatabaseRuntimeLock {
+    _file: std::fs::File,
+    #[cfg(unix)]
+    _inode_lock_file: std::fs::File,
+    #[cfg(unix)]
+    _db_pin: std::fs::File,
+    #[cfg(unix)]
+    db_dev_ino: (u64, u64),
+    canonical_db_path: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl DatabaseRuntimeLock {
+    pub fn lock_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn canonical_db_path(&self) -> &Path {
+        &self.canonical_db_path
+    }
+
+    /// Opens the locked SQLite store directly from the locked canonical path and verifies
+    /// the opened database inode still matches the held exclusive OS lock before running
+    /// any migration or recovery (eliminates lock-to-open TOCTOU swaps; R2-P1-05).
+    pub fn open_store(&self) -> Result<Store, StoreError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let pre_meta = std::fs::symlink_metadata(&self.canonical_db_path).map_err(|e| {
+                StoreError::DatabaseLocked(format!(
+                    "locked database path {} unavailable: {e}",
+                    self.canonical_db_path.display()
+                ))
+            })?;
+            if pre_meta.file_type().is_symlink()
+                || !pre_meta.file_type().is_file()
+                || (pre_meta.dev(), pre_meta.ino()) != self.db_dev_ino
+            {
+                return Err(StoreError::DatabaseLocked(format!(
+                    "database path {} changed inode after lock acquisition",
+                    self.canonical_db_path.display()
+                )));
+            }
+        }
+        let conn = Connection::open(&self.canonical_db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened_path: String = conn.query_row(
+                "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                [],
+                |r| r.get(0),
+            )?;
+            let post_meta = std::fs::symlink_metadata(&opened_path).map_err(|e| {
+                StoreError::DatabaseLocked(format!(
+                    "cannot verify opened database path {opened_path}: {e}"
+                ))
+            })?;
+            let pin_meta = self._db_pin.metadata().map_err(|e| {
+                StoreError::DatabaseLocked(format!("cannot stat pinned database fd: {e}"))
+            })?;
+            if post_meta.file_type().is_symlink()
+                || !post_meta.file_type().is_file()
+                || (post_meta.dev(), post_meta.ino()) != self.db_dev_ino
+                || (pin_meta.dev(), pin_meta.ino()) != self.db_dev_ino
+            {
+                return Err(StoreError::DatabaseLocked(format!(
+                    "opened SQLite file {opened_path} does not match locked inode"
+                )));
+            }
+        }
+        // Acquire SQLite EXCLUSIVE locking mode on the DB inode itself BEFORE running any
+        // migrations or recovery so even an isolated-env hardlink opener fails closed immediately!
+        conn.execute_batch("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE;")
+            .map_err(|e| {
+                StoreError::DatabaseLocked(format!(
+                    "cannot acquire SQLite exclusive mode on {}: {e}",
+                    self.canonical_db_path.display()
+                ))
+            })?;
+        conn.execute_batch("BEGIN IMMEDIATE; COMMIT;")
+            .map_err(|e| {
+                StoreError::DatabaseLocked(format!(
+                    "{} is locked by another process: {e}",
+                    self.canonical_db_path.display()
+                ))
+            })?;
+        Store::init(conn)
+    }
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
+    fn geteuid() -> u32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,8 +210,17 @@ pub struct AttemptRecord {
     pub final_total_minor: Option<i64>,
     pub order_id: Option<String>,
     pub pay_clicked_at: Option<String>,
+    pub pay_dispatched_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Atomic budget disposition paired with a terminal attempt transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalBudgetAction {
+    None,
+    Commit(i64),
+    Release,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +229,10 @@ pub struct PayClaimToken {
     pub claim_token: String,
     pub claimed_at: DateTime<Utc>,
     pub total_minor: i64,
+    pub day_key: String,
+    pub currency: String,
+    pub post_claim_daily_spend_minor: i64,
+    pub post_claim_daily_count: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -190,7 +309,10 @@ pub struct SevenDaySummary {
     pub p50_ingest_to_checkout_ms: Option<f64>,
     pub p50_ingest_to_pay_ms: Option<f64>,
     pub spend_7d_minor: i64,
+    pub spend_7d_reserved_minor: i64,
     pub spend_today_minor: i64,
+    pub spend_today_committed_minor: i64,
+    pub spend_today_reserved_minor: i64,
     pub daily_cap_minor: i64,
     pub orders_today: u32,
     pub daily_count_cap: u32,
@@ -224,6 +346,7 @@ pub struct ExportedOrder {
 }
 
 type ClaimRow = (String, Option<String>, Option<String>, String, String);
+type ReconcileRow = (String, String, i64, Option<i64>, Option<String>, String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmitOutcome {
@@ -241,6 +364,16 @@ pub fn utc_day_key(ts: DateTime<Utc>) -> String {
     ts.format("%Y-%m-%d").to_string()
 }
 
+fn ceil_remaining_seconds(until: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
+    let rem = until.signed_duration_since(now);
+    if rem <= Duration::zero() {
+        return 0;
+    }
+    let secs = rem.num_seconds();
+    let extra = if rem.subsec_nanos() > 0 { 1 } else { 0 };
+    secs.saturating_add(extra).max(1)
+}
+
 pub fn make_item_key(search_id: &str, market: &str, item_id: &str) -> String {
     format!(
         "{}:{}:{}",
@@ -250,15 +383,240 @@ pub fn make_item_key(search_id: &str, market: &str, item_id: &str) -> String {
     )
 }
 
-impl Store {
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
+fn canonicalize_db_path(db_path: &Path) -> Result<std::path::PathBuf, StoreError> {
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    match std::fs::symlink_metadata(db_path) {
+        Ok(meta) => {
+            // Refuse symlinked DB files fail-closed: SQLite WAL sidecars break across symlink
+            // paths and symlink retargeting creates lock-to-open TOCTOU races (R2-P1-05).
+            if meta.file_type().is_symlink() {
+                return Err(StoreError::DatabaseLocked(format!(
+                    "refusing symlink database path {}",
+                    db_path.display()
+                )));
+            }
+            if meta.file_type().is_dir() {
+                return Err(StoreError::DatabaseLocked(format!(
+                    "database path {} is a directory",
+                    db_path.display()
+                )));
+            }
+            std::fs::canonicalize(db_path).map_err(|e| {
+                StoreError::DatabaseLocked(format!(
+                    "cannot resolve database path {}: {e}",
+                    db_path.display()
+                ))
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+                StoreError::DatabaseLocked(format!(
+                    "cannot canonicalize database directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+            let file_name = db_path.file_name().ok_or_else(|| {
+                StoreError::DatabaseLocked(format!(
+                    "invalid database path without filename: {}",
+                    db_path.display()
+                ))
+            })?;
+            Ok(canon_parent.join(file_name))
+        }
+        Err(e) => Err(StoreError::DatabaseLocked(format!(
+            "cannot inspect database path {}: {e}",
+            db_path.display()
+        ))),
+    }
+}
+
+#[cfg(unix)]
+fn open_and_flock_regular_file(lock_path: &Path) -> Result<std::fs::File, StoreError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    if let Ok(meta) = std::fs::symlink_metadata(lock_path) {
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+            return Err(StoreError::DatabaseLocked(format!(
+                "refusing non-regular runtime lock path {}",
+                lock_path.display()
+            )));
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|e| StoreError::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+    let path_meta = std::fs::symlink_metadata(lock_path)
+        .map_err(|e| StoreError::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| StoreError::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+    if path_meta.file_type().is_symlink()
+        || !path_meta.file_type().is_file()
+        || path_meta.dev() != fd_meta.dev()
+        || path_meta.ino() != fd_meta.ino()
+    {
+        return Err(StoreError::DatabaseLocked(format!(
+            "runtime lock path {} changed or is a symlink",
+            lock_path.display()
+        )));
+    }
+    // LOCK_EX (2) | LOCK_NB (4) on both macOS/BSD and Linux
+    let rc = unsafe { flock(file.as_raw_fd(), 2 | 4) };
+    if rc != 0 {
+        return Err(StoreError::DatabaseLocked(format!(
+            "{} is locked by another process",
+            lock_path.display()
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn ensure_private_inode_lock_dir() -> Result<std::path::PathBuf, StoreError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let uid = unsafe { geteuid() };
+    // Use env-independent canonical `/tmp` (NEVER `XDG_RUNTIME_DIR` or `TMPDIR`!) so processes
+    // running with different session env vars always contend on the exact same inode lockfile!
+    let base = std::fs::canonicalize(Path::new("/tmp"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"));
+    let dir = base.join(format!("magpie-v2-locks-{uid}"));
+    if !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        if let Err(e) = builder.create(&dir) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(StoreError::DatabaseLocked(format!(
+                    "cannot create private lock dir {}: {e}",
+                    dir.display()
+                )));
             }
         }
-        let conn = Connection::open(path)?;
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| {
+        StoreError::DatabaseLocked(format!("cannot stat lock dir {}: {e}", dir.display()))
+    })?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || meta.uid() != uid
+        || (meta.mode() & 0o077) != 0
+    {
+        return Err(StoreError::DatabaseLocked(format!(
+            "unsafe private lock directory {} (must be non-symlink 0700 owned by uid {uid})",
+            dir.display()
+        )));
+    }
+    Ok(dir)
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let canonical = canonicalize_db_path(path)?;
+        let conn = Connection::open(&canonical)?;
         Self::init(conn)
+    }
+
+    /// Atomically acquires the exclusive OS runtime lock and opens the verified locked database
+    /// inode so symlink/hardlink/swap bypasses cannot mutate an active `pay_claimed` attempt (R2-P1-05).
+    pub fn open_locked(db_path: &Path) -> Result<(Self, DatabaseRuntimeLock), StoreError> {
+        let lock = Self::acquire_runtime_lock(db_path)?;
+        let store = lock.open_store()?;
+        Ok((store, lock))
+    }
+
+    /// Acquires an exclusive non-blocking OS lock on BOTH `<canonical_db_path>.lock` AND (on Unix)
+    /// a per-UID 0700 inode-keyed lock (`inode-<dev>-<ino>.lock`, defeating hard links cleanly
+    /// without conflicting with SQLite's own file locks) before startup recovery (R2-P1-05).
+    pub fn acquire_runtime_lock(db_path: &Path) -> Result<DatabaseRuntimeLock, StoreError> {
+        let canonical_db = canonicalize_db_path(db_path)?;
+        let mut lock_os = canonical_db.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = std::path::PathBuf::from(lock_os);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+            // 1. Ensure canonical DB file exists as a regular non-symlink file and pin its (dev, ino)
+            //    without calling flock() on the SQLite file itself (macOS XNU shares flock/fcntl tables).
+            let db_pin = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(&canonical_db)
+                .map_err(|e| {
+                    StoreError::DatabaseLocked(format!("{}: {e}", canonical_db.display()))
+                })?;
+            let db_path_meta = std::fs::symlink_metadata(&canonical_db).map_err(|e| {
+                StoreError::DatabaseLocked(format!("{}: {e}", canonical_db.display()))
+            })?;
+            let db_fd_meta = db_pin.metadata().map_err(|e| {
+                StoreError::DatabaseLocked(format!("{}: {e}", canonical_db.display()))
+            })?;
+            if db_path_meta.file_type().is_symlink()
+                || !db_path_meta.file_type().is_file()
+                || db_path_meta.dev() != db_fd_meta.dev()
+                || db_path_meta.ino() != db_fd_meta.ino()
+            {
+                return Err(StoreError::DatabaseLocked(format!(
+                    "database path {} changed or is a symlink",
+                    canonical_db.display()
+                )));
+            }
+            let db_dev_ino = (db_fd_meta.dev(), db_fd_meta.ino());
+
+            // 2. Lock the inode-keyed lockfile (identical across ALL hard links to the same DB!)
+            let inode_lock_dir = ensure_private_inode_lock_dir()?;
+            let inode_lock_path = inode_lock_dir.join(format!(
+                "inode-{:016x}-{:016x}.lock",
+                db_dev_ino.0, db_dev_ino.1
+            ));
+            let inode_lock_file = open_and_flock_regular_file(&inode_lock_path)?;
+
+            // 3. Also lock the canonical `<canonical_db>.lock` companion file
+            let file = open_and_flock_regular_file(&lock_path)?;
+
+            Ok(DatabaseRuntimeLock {
+                _file: file,
+                _inode_lock_file: inode_lock_file,
+                _db_pin: db_pin,
+                db_dev_ino,
+                canonical_db_path: canonical_db,
+                path: lock_path,
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+                .map_err(|e| StoreError::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+            Ok(DatabaseRuntimeLock {
+                _file: file,
+                canonical_db_path: canonical_db,
+                path: lock_path,
+            })
+        }
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
@@ -270,7 +628,7 @@ impl Store {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
+            PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             ",
@@ -363,6 +721,7 @@ impl Store {
                     order_id TEXT,
                     pay_claim_token TEXT UNIQUE,
                     pay_clicked_at TEXT,
+                    pay_dispatched_at TEXT,
                     crossed_checkout INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -436,16 +795,40 @@ impl Store {
                 ",
             )?;
             let now = Utc::now().to_rfc3339();
+            let has_dispatched_col: bool = {
+                let mut stmt = conn.prepare("PRAGMA table_info(purchase_attempts)")?;
+                let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut found = false;
+                for c in cols {
+                    if c? == "pay_dispatched_at" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_dispatched_col {
+                conn.execute(
+                    "ALTER TABLE purchase_attempts ADD COLUMN pay_dispatched_at TEXT",
+                    [],
+                )?;
+            }
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?1)",
+                params![now],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
                 params![now],
             )?;
             Ok(())
         })
     }
 
-    /// Startup crash recovery: transitions any leftover `pay_claimed` attempts
-    /// to `unknown_reconcile` so operators can reconcile them safely.
+    /// Startup crash recovery in one atomic transaction:
+    /// 1. Transitions any leftover `pay_claimed` attempts to `unknown_reconcile` (preserving committed budgets).
+    /// 2. Recovers abandoned pre-claim attempts (`queued`, `navigated`, `awaiting_confirm` without pay claim)
+    ///    to `failed_before_submit` and releases their unused `'reserved'` budget reservations.
     pub fn recover_incomplete_pay_claims(&self) -> Result<usize, StoreError> {
         let now = Utc::now().to_rfc3339();
         self.with_conn(|conn| {
@@ -476,6 +859,52 @@ impl Store {
                     params![aid, now],
                 )?;
             }
+
+            // Recover abandoned pre-claim attempts (never claimed Pay) and release their unused reservations.
+            // Explicitly excludes completed `open_instant` navigations (R2-P2-01).
+            let abandoned: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT attempt_id, state FROM purchase_attempts
+                     WHERE (state IN ('queued', 'awaiting_confirm')
+                            OR (state = 'navigated' AND mode != 'open_instant'))
+                       AND pay_claim_token IS NULL
+                       AND pay_clicked_at IS NULL",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for (aid, from_state) in &abandoned {
+                tx.execute(
+                    "UPDATE purchase_attempts
+                     SET state = 'failed_before_submit',
+                         reason = COALESCE(reason, 'startup_recovered_abandoned_pre_claim'),
+                         updated_at = ?2
+                     WHERE attempt_id = ?1",
+                    params![aid, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO attempt_transitions(attempt_id, from_state, to_state, reason, created_at)
+                     VALUES (?1, ?2, 'failed_before_submit', 'startup_recovered_abandoned_pre_claim', ?3)",
+                    params![aid, from_state, now],
+                )?;
+            }
+            tx.execute(
+                "UPDATE budget_reservations
+                 SET state = 'released', updated_at = ?1
+                 WHERE state = 'reserved'
+                   AND attempt_id IN (
+                       SELECT attempt_id FROM purchase_attempts
+                       WHERE pay_claim_token IS NULL
+                         AND pay_clicked_at IS NULL
+                         AND state NOT IN ('pay_claimed', 'submitted', 'unknown_reconcile', 'succeeded')
+                   )",
+                params![now],
+            )?;
+
             tx.commit()?;
             Ok(ids.len())
         })
@@ -745,16 +1174,40 @@ impl Store {
         }
     }
 
-    // ---- Doctor Proofs ----
+    // ---- Doctor Proofs (bound per local Chrome profile + market; R2-P1-07) ----
 
-    pub fn record_doctor_pass(&self, pass: &DoctorPass) -> Result<(), StoreError> {
-        let key = format!("doctor_pass:{}", pass.market.to_ascii_uppercase());
+    pub fn record_doctor_pass_for_profile(
+        &self,
+        profile: &str,
+        pass: &DoctorPass,
+    ) -> Result<(), StoreError> {
+        let prof = profile.trim();
+        let prof_key = if prof.is_empty() { "default" } else { prof };
+        let key = format!(
+            "doctor_pass:{}:{}",
+            prof_key,
+            pass.market.to_ascii_uppercase()
+        );
         self.set_setting(&key, pass)
     }
 
-    pub fn get_doctor_pass(&self, market: &str) -> Result<Option<DoctorPass>, StoreError> {
-        let key = format!("doctor_pass:{}", market.to_ascii_uppercase());
+    pub fn get_doctor_pass_for_profile(
+        &self,
+        profile: &str,
+        market: &str,
+    ) -> Result<Option<DoctorPass>, StoreError> {
+        let prof = profile.trim();
+        let prof_key = if prof.is_empty() { "default" } else { prof };
+        let key = format!("doctor_pass:{}:{}", prof_key, market.to_ascii_uppercase());
         self.get_setting(&key)
+    }
+
+    pub fn record_doctor_pass(&self, pass: &DoctorPass) -> Result<(), StoreError> {
+        self.record_doctor_pass_for_profile("default", pass)
+    }
+
+    pub fn get_doctor_pass(&self, market: &str) -> Result<Option<DoctorPass>, StoreError> {
+        self.get_doctor_pass_for_profile("default", market)
     }
 
     // ---- Feed Cursors ----
@@ -1034,34 +1487,192 @@ impl Store {
         })
     }
 
+    /// Atomically transitions an attempt, appends transition history, and updates its
+    /// budget reservation (commit/release) inside a single `BEGIN IMMEDIATE` transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_attempt_outcome(
+        &self,
+        attempt_id: &str,
+        to_state: AttemptState,
+        reason: Option<&str>,
+        final_total_minor: Option<i64>,
+        order_id: Option<&str>,
+        crossed_checkout: Option<bool>,
+        budget_action: FinalBudgetAction,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let prev: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM purchase_attempts WHERE attempt_id = ?1",
+                    params![attempt_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            tx.execute(
+                "UPDATE purchase_attempts
+                 SET state = ?2,
+                     reason = COALESCE(?3, reason),
+                     final_total_minor = COALESCE(?4, final_total_minor),
+                     order_id = COALESCE(?5, order_id),
+                     crossed_checkout = CASE WHEN ?6 IS NOT NULL THEN ?6 ELSE crossed_checkout END,
+                     updated_at = ?7
+                 WHERE attempt_id = ?1",
+                params![
+                    attempt_id,
+                    to_state.as_str(),
+                    reason,
+                    final_total_minor,
+                    order_id,
+                    crossed_checkout.map(|b| if b { 1i64 } else { 0i64 }),
+                    now
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO attempt_transitions(attempt_id, from_state, to_state, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![attempt_id, prev, to_state.as_str(), reason, now],
+            )?;
+            match budget_action {
+                FinalBudgetAction::None => {}
+                FinalBudgetAction::Commit(actual_total_minor) => {
+                    let updated = tx.execute(
+                        "UPDATE budget_reservations
+                         SET amount_minor = ?2, state = 'committed', updated_at = ?3
+                         WHERE attempt_id = ?1",
+                        params![attempt_id, actual_total_minor, now],
+                    )?;
+                    if updated != 1 {
+                        return Err(StoreError::InvalidReconcileState(
+                            "missing_budget_reservation_for_commit".to_string(),
+                        ));
+                    }
+                }
+                FinalBudgetAction::Release => {
+                    tx.execute(
+                        "UPDATE budget_reservations
+                         SET state = 'released', updated_at = ?2
+                         WHERE attempt_id = ?1 AND state = 'reserved'",
+                        params![attempt_id, now],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Records a pre-dispatch audit intent transition before the final in-memory authorization check.
+    pub fn record_pay_dispatch_intent(&self, attempt_id: &str) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO attempt_transitions(attempt_id, from_state, to_state, reason, created_at)
+                 VALUES (?1, 'pay_claimed', 'pay_claimed', 'pay_dispatch_intent', ?2)",
+                params![attempt_id, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records the timestamp after browser click or direct submit dispatch completes.
+    pub fn record_pay_dispatched(&self, attempt_id: &str) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE purchase_attempts
+                 SET pay_dispatched_at = COALESCE(pay_dispatched_at, ?2), updated_at = ?2
+                 WHERE attempt_id = ?1",
+                params![attempt_id, now],
+            )?;
+            Ok(())
+        })
+    }
+
     /// **ATOMIC CAS CLICK-ONCE FINANCIAL INVARIANT (CROSS-SEARCH SAFE)**
     ///
-    /// Executes inside SQLite `BEGIN IMMEDIATE`:
-    /// 1. Verifies the attempt exists, has NEVER been pay-claimed (`pay_claim_token IS NULL`
-    ///    and `pay_clicked_at IS NULL`), and is in a claimable pre-pay state.
-    /// 2. Rejects with `AlreadyClaimed("item_already_pay_claimed")` if ANY other row with
-    ///    the same `(market, item_id)` already has `pay_claim_token IS NOT NULL OR pay_clicked_at IS NOT NULL`
-    ///    (backed additionally by `UNIQUE INDEX idx_attempts_pay_once_per_item`).
-    /// 3. Enforces per-currency `max_daily_spend_minor` AND global cross-currency `max_daily_count`.
-    /// 4. Atomically writes `pay_claim_token`, `pay_clicked_at`, `state = 'pay_claimed'`,
-    ///    `final_total_minor`, and upserts `budget_reservations` (`currency = excluded.currency`, `state = 'committed'`).
+    /// Executes inside SQLite `BEGIN IMMEDIATE` (with `PRAGMA synchronous = FULL`):
+    /// 1. Computes current UTC accounting day AFTER transaction acquisition (preventing stale caller day_key).
+    /// 2. Enforces global unsettled-payment lock, cross-search `(market, item_id)` uniqueness,
+    ///    per-currency `max_daily_spend_minor`, and global `max_daily_count`.
+    /// 3. Atomically writes `pay_claim_token`, `pay_clicked_at`, `state = 'pay_claimed'`,
+    ///    `final_total_minor`, and upserts `budget_reservations` (`day_key = excluded.day_key`, `state = 'committed'`).
     #[allow(clippy::too_many_arguments)]
     pub fn claim_pay_click(
         &self,
         attempt_id: &str,
-        day_key: &str,
+        _caller_day_key: &str,
         currency: &str,
         final_total_minor: i64,
         max_daily_spend_minor: i64,
         max_daily_count: u32,
     ) -> Result<PayClaimToken, StoreError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
+        self.claim_pay_click_at_inner(
+            attempt_id,
+            currency,
+            final_total_minor,
+            max_daily_spend_minor,
+            max_daily_count,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_pay_click_at(
+        &self,
+        attempt_id: &str,
+        _caller_day_key: &str,
+        currency: &str,
+        final_total_minor: i64,
+        max_daily_spend_minor: i64,
+        max_daily_count: u32,
+        now: DateTime<Utc>,
+    ) -> Result<PayClaimToken, StoreError> {
+        self.claim_pay_click_at_inner(
+            attempt_id,
+            currency,
+            final_total_minor,
+            max_daily_spend_minor,
+            max_daily_count,
+            Some(now),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn claim_pay_click_at_inner(
+        &self,
+        attempt_id: &str,
+        currency: &str,
+        final_total_minor: i64,
+        max_daily_spend_minor: i64,
+        max_daily_count: u32,
+        fixed_now: Option<DateTime<Utc>>,
+    ) -> Result<PayClaimToken, StoreError> {
         let token = Uuid::new_v4().to_string();
         let cur = currency.to_ascii_uppercase();
 
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // Compute UTC accounting timestamp AFTER acquiring BEGIN IMMEDIATE so stale caller dates cannot apply (P1-06)
+            let now = fixed_now.unwrap_or_else(Utc::now);
+            let now_str = now.to_rfc3339();
+            let effective_day_key = utc_day_key(now);
+
+            // Global unsettled-payment invariant enforced atomically inside BEGIN IMMEDIATE!
+            let unsettled: u32 = tx.query_row(
+                "SELECT COUNT(*) FROM purchase_attempts
+                 WHERE attempt_id != ?1
+                   AND (state IN ('pay_claimed', 'submitted', 'unknown_reconcile')
+                        OR (state = 'needs_user_action' AND (pay_claim_token IS NOT NULL OR pay_clicked_at IS NOT NULL)))",
+                params![attempt_id],
+                |r| r.get(0),
+            )?;
+            if unsettled > 0 {
+                return Err(StoreError::AlreadyClaimed(
+                    "unsettled_payment_reconcile_required".to_string(),
+                ));
+            }
 
             let row: Option<ClaimRow> = tx
                 .query_row(
@@ -1108,9 +1719,11 @@ impl Store {
                 ));
             }
 
-            let other_spend = query_daily_spend_tx(&tx, day_key, &cur, Some(attempt_id))?;
-            let other_global_count = query_daily_global_count_tx(&tx, day_key, Some(attempt_id))?;
-            if other_spend + final_total_minor > max_daily_spend_minor {
+            let other_spend =
+                query_daily_spend_tx(&tx, &effective_day_key, &cur, Some(attempt_id))?;
+            let other_global_count =
+                query_daily_global_count_tx(&tx, &effective_day_key, Some(attempt_id))?;
+            if other_spend.saturating_add(final_total_minor) > max_daily_spend_minor {
                 return Err(StoreError::DailySpendCapExceeded {
                     used_minor: other_spend,
                     requested_minor: final_total_minor,
@@ -1148,11 +1761,19 @@ impl Store {
                 "INSERT INTO budget_reservations(reservation_id, attempt_id, day_key, currency, amount_minor, state, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'committed', ?6, ?6)
                  ON CONFLICT(attempt_id) DO UPDATE SET
+                   day_key = excluded.day_key,
                    amount_minor = excluded.amount_minor,
                    currency = excluded.currency,
                    state = 'committed',
                    updated_at = excluded.updated_at",
-                params![res_id, attempt_id, day_key, cur, final_total_minor, now_str],
+                params![
+                    res_id,
+                    attempt_id,
+                    effective_day_key,
+                    cur,
+                    final_total_minor,
+                    now_str
+                ],
             )?;
 
             tx.execute(
@@ -1167,6 +1788,10 @@ impl Store {
                 claim_token: token,
                 claimed_at: now,
                 total_minor: final_total_minor,
+                day_key: effective_day_key,
+                currency: cur,
+                post_claim_daily_spend_minor: other_spend.saturating_add(final_total_minor),
+                post_claim_daily_count: other_global_count.saturating_add(1),
             })
         })
     }
@@ -1303,7 +1928,7 @@ impl Store {
             )?;
             tx.commit()?;
 
-            let remaining = (effective_until - now).num_seconds().max(0);
+            let remaining = ceil_remaining_seconds(effective_until, now);
             Ok(CooldownState {
                 active: remaining > 0,
                 until: Some(effective_until),
@@ -1326,8 +1951,8 @@ impl Store {
         else {
             return Ok(CooldownState::default());
         };
-        let remaining = (until - now).num_seconds();
-        if remaining > 0 {
+        if until > now {
+            let remaining = ceil_remaining_seconds(until, now);
             Ok(CooldownState {
                 active: true,
                 until: Some(until),
@@ -1495,6 +2120,8 @@ impl Store {
                 window_days: 7,
                 currency: cur.clone(),
                 spend_today_minor: daily_usage.total_spend_minor,
+                spend_today_committed_minor: daily_usage.committed_spend_minor,
+                spend_today_reserved_minor: daily_usage.reserved_spend_minor,
                 daily_cap_minor,
                 orders_today: daily_usage.total_count,
                 daily_count_cap,
@@ -1520,9 +2147,6 @@ impl Store {
                     "open_instant" => summary.open_instant_attempts += cnt,
                     "fast_hold" => {
                         summary.fast_hold_attempts += cnt;
-                        if state == "held" {
-                            summary.fast_hold_held += cnt;
-                        }
                     }
                     "prompted_pay" => {
                         summary.prompted_pay_attempts += cnt;
@@ -1540,11 +2164,35 @@ impl Store {
                 }
             }
 
+            // Count historical FastHold attempts that ever reached `held` (releasing a tab never decrements it)
+            summary.fast_hold_held = conn.query_row(
+                "SELECT COUNT(*)
+                 FROM purchase_attempts pa
+                 WHERE pa.mode = 'fast_hold'
+                   AND pa.created_at >= ?1
+                   AND (
+                       pa.state IN ('held', 'released')
+                       OR EXISTS (
+                           SELECT 1 FROM attempt_transitions t
+                           WHERE t.attempt_id = pa.attempt_id AND t.to_state = 'held'
+                       )
+                   )",
+                params![cutoff_7d],
+                |r| r.get(0),
+            )?;
+
             summary.spend_7d_minor = conn.query_row(
                 "SELECT COALESCE(SUM(amount_minor), 0)
                  FROM budget_reservations
-                 WHERE day_key >= ?1 AND currency = ?2 AND state = 'committed'",
-                params![day_cutoff_7d, cur],
+                 WHERE day_key >= ?1 AND day_key <= ?3 AND currency = ?2 AND state = 'committed'",
+                params![day_cutoff_7d, cur, today],
+                |r| r.get(0),
+            )?;
+            summary.spend_7d_reserved_minor = conn.query_row(
+                "SELECT COALESCE(SUM(amount_minor), 0)
+                 FROM budget_reservations
+                 WHERE day_key >= ?1 AND day_key <= ?3 AND currency = ?2 AND state = 'reserved'",
+                params![day_cutoff_7d, cur, today],
                 |r| r.get(0),
             )?;
 
@@ -1670,14 +2318,14 @@ impl Store {
         })
     }
 
-    // ---- Recent Attempts & Strict Reconciliation ----
+    // ---- Recent Attempts, Unsettled Payments & Strict Reconciliation ----
 
     pub fn list_recent_attempts(&self, limit: usize) -> Result<Vec<AttemptRecord>, StoreError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT attempt_id, item_key, event_id, search_id, item_id, market, currency,
                         title, url, mode, state, reason, reasons_json, item_price_minor,
-                        final_total_minor, order_id, pay_clicked_at, created_at, updated_at
+                        final_total_minor, order_id, pay_clicked_at, pay_dispatched_at, created_at, updated_at
                  FROM purchase_attempts
                  ORDER BY created_at DESC
                  LIMIT ?1",
@@ -1701,8 +2349,9 @@ impl Store {
                     final_total_minor: r.get(14)?,
                     order_id: r.get(15)?,
                     pay_clicked_at: r.get(16)?,
-                    created_at: r.get(17)?,
-                    updated_at: r.get(18)?,
+                    pay_dispatched_at: r.get(17)?,
+                    created_at: r.get(18)?,
+                    updated_at: r.get(19)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -1713,38 +2362,157 @@ impl Store {
         })
     }
 
-    /// Operator reconciliation permitted ONLY on `unknown_reconcile`, `submitted`, or `needs_user_action`.
-    /// When `confirmed_paid == true`, ALWAYS upserts/commits `budget_reservations` even if a prior
-    /// reservation was `'released'`, so manual payments count toward daily spend & count caps (P1 #4).
+    /// Lists ALL unsettled payment attempts requiring operator reconciliation regardless of recent skipped activity.
+    pub fn list_unsettled_attempts(&self) -> Result<Vec<AttemptRecord>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT attempt_id, item_key, event_id, search_id, item_id, market, currency,
+                        title, url, mode, state, reason, reasons_json, item_price_minor,
+                        final_total_minor, order_id, pay_clicked_at, pay_dispatched_at, created_at, updated_at
+                 FROM purchase_attempts
+                 WHERE state IN ('pay_claimed', 'submitted', 'unknown_reconcile')
+                    OR (state = 'needs_user_action' AND (pay_claim_token IS NOT NULL OR pay_clicked_at IS NOT NULL))
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(AttemptRecord {
+                    attempt_id: r.get(0)?,
+                    item_key: r.get(1)?,
+                    event_id: r.get(2)?,
+                    search_id: r.get(3)?,
+                    item_id: r.get(4)?,
+                    market: r.get(5)?,
+                    currency: r.get(6)?,
+                    title: r.get(7)?,
+                    url: r.get(8)?,
+                    mode: r.get(9)?,
+                    state: r.get(10)?,
+                    reason: r.get(11)?,
+                    reasons_json: r.get(12)?,
+                    item_price_minor: r.get(13)?,
+                    final_total_minor: r.get(14)?,
+                    order_id: r.get(15)?,
+                    pay_clicked_at: r.get(16)?,
+                    pay_dispatched_at: r.get(17)?,
+                    created_at: r.get(18)?,
+                    updated_at: r.get(19)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Operator reconciliation permitted on `unknown_reconcile`, `submitted`, `needs_user_action`,
+    /// or `held` (when confirming a manual FastHold purchase).
     pub fn reconcile_attempt(
         &self,
         attempt_id: &str,
         confirmed_paid: bool,
         order_id: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.reconcile_attempt_detailed(attempt_id, confirmed_paid, order_id, None, None)
+    }
+
+    /// Detailed operator reconciliation supporting an explicit verified final total and payment date.
+    pub fn reconcile_attempt_detailed(
+        &self,
+        attempt_id: &str,
+        confirmed_paid: bool,
+        order_id: Option<&str>,
+        actual_total_minor: Option<i64>,
+        paid_day_key: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.reconcile_attempt_with_options(
+            attempt_id,
+            confirmed_paid,
+            order_id,
+            actual_total_minor,
+            paid_day_key,
+            false,
+        )
+    }
+
+    /// Like `reconcile_attempt_detailed`, optionally allowing recovery of a stuck `pay_claimed`
+    /// row ONLY when the orchestrator holds its control lock and has verified zero in-flight pay
+    /// attempts (R2-P2-09). Restricted to `pub(crate)` so external callers cannot bypass synchronization.
+    pub(crate) fn reconcile_attempt_with_options(
+        &self,
+        attempt_id: &str,
+        confirmed_paid: bool,
+        order_id: Option<&str>,
+        actual_total_minor: Option<i64>,
+        paid_day_key: Option<&str>,
+        allow_pay_claimed_recovery: bool,
+    ) -> Result<(), StoreError> {
+        if let Some(amt) = actual_total_minor {
+            if amt <= 0 || amt > CAP_MAX_CHECKOUT_TOTAL_MINOR {
+                return Err(StoreError::InvalidReconcileState(format!(
+                    "actual_total_minor must be in 1..={CAP_MAX_CHECKOUT_TOTAL_MINOR}"
+                )));
+            }
+        }
         let now_dt = Utc::now();
+        let validated_day_key = if let Some(dk) = paid_day_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = chrono::NaiveDate::parse_from_str(dk, "%Y-%m-%d").map_err(|_| {
+                StoreError::InvalidReconcileState(
+                    "paid_day_key must be canonical YYYY-MM-DD".to_string(),
+                )
+            })?;
+            let canonical = parsed.format("%Y-%m-%d").to_string();
+            if dk != canonical {
+                return Err(StoreError::InvalidReconcileState(
+                    "paid_day_key must be canonical zero-padded YYYY-MM-DD".to_string(),
+                ));
+            }
+            if parsed > now_dt.date_naive() {
+                return Err(StoreError::InvalidReconcileState(
+                    "paid_day_key cannot be in the future".to_string(),
+                ));
+            }
+            Some(canonical)
+        } else {
+            None
+        };
+
         let now = now_dt.to_rfc3339();
         let fallback_day_key = utc_day_key(now_dt);
 
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let row: Option<(String, String, i64, Option<i64>, String)> = tx
+            let row: Option<ReconcileRow> = tx
                 .query_row(
-                    "SELECT state, currency, item_price_minor, final_total_minor, created_at
+                    "SELECT state, currency, item_price_minor, final_total_minor, pay_clicked_at, created_at
                      FROM purchase_attempts WHERE attempt_id = ?1",
                     params![attempt_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let Some((st, currency, item_price_minor, final_total_minor, created_at)) = row else {
+            let Some((st, currency, item_price_minor, final_total_minor, pay_clicked_at, created_at)) =
+                row
+            else {
                 return Err(StoreError::InvalidReconcileState(
                     "attempt_not_found".to_string(),
                 ));
             };
-            if !matches!(
+            let allowed = matches!(
                 st.as_str(),
                 "unknown_reconcile" | "submitted" | "needs_user_action"
-            ) {
+            ) || (st == "held" && confirmed_paid)
+                || (st == "pay_claimed" && allow_pay_claimed_recovery);
+            if !allowed {
                 return Err(StoreError::InvalidReconcileState(format!(
                     "reconcile_not_allowed_in_state:{st}"
                 )));
@@ -1761,9 +2529,17 @@ impl Store {
                  SET state = ?2,
                      reason = ?3,
                      order_id = COALESCE(?4, order_id),
-                     updated_at = ?5
+                     final_total_minor = COALESCE(?5, final_total_minor),
+                     updated_at = ?6
                  WHERE attempt_id = ?1",
-                params![attempt_id, next_state.as_str(), reason, order_id, now],
+                params![
+                    attempt_id,
+                    next_state.as_str(),
+                    reason,
+                    order_id,
+                    actual_total_minor,
+                    now
+                ],
             )?;
             tx.execute(
                 "INSERT INTO attempt_transitions(attempt_id, from_state, to_state, reason, created_at)
@@ -1779,16 +2555,21 @@ impl Store {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let day_key = prior_res
-                    .as_ref()
-                    .map(|(dk, _)| dk.clone())
+                let pay_date_key = pay_clicked_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| utc_day_key(d.with_timezone(&Utc)));
+                let day_key = validated_day_key
+                    .or(pay_date_key)
+                    .or_else(|| prior_res.as_ref().map(|(dk, _)| dk.clone()))
                     .or_else(|| {
                         DateTime::parse_from_rfc3339(&created_at)
                             .ok()
                             .map(|d| utc_day_key(d.with_timezone(&Utc)))
                     })
                     .unwrap_or(fallback_day_key);
-                let commit_amount = final_total_minor
+                let commit_amount = actual_total_minor
+                    .or(final_total_minor)
                     .or_else(|| prior_res.map(|(_, amt)| amt))
                     .unwrap_or(item_price_minor);
                 let res_id = Uuid::new_v4().to_string();
@@ -1796,6 +2577,7 @@ impl Store {
                     "INSERT INTO budget_reservations(reservation_id, attempt_id, day_key, currency, amount_minor, state, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, 'committed', ?6, ?6)
                      ON CONFLICT(attempt_id) DO UPDATE SET
+                       day_key = excluded.day_key,
                        amount_minor = excluded.amount_minor,
                        currency = excluded.currency,
                        state = 'committed',
@@ -2205,7 +2987,15 @@ mod tests {
                 "https://www.vinted.fr/items/20002", "turbo_auto_pay", AttemptState::Held, None, None, 2_000,
             )
             .unwrap();
-        // Global daily count = 1 MUST block EUR order too!
+        // While UK claim is unsettled (`pay_claimed`), FR claim MUST be rejected by global unsettled lock!
+        assert!(matches!(
+            store.claim_pay_click(&aid_fr, &day, "EUR", 2_500, 10_000, 5),
+            Err(StoreError::AlreadyClaimed(ref msg)) if msg == "unsettled_payment_reconcile_required"
+        ));
+        // Once UK succeeds, global daily count = 1 MUST block EUR order too!
+        store
+            .transition_attempt(&aid_uk, AttemptState::Succeeded, None, Some(2_500), Some("ORD-1"), Some(true))
+            .unwrap();
         assert!(matches!(
             store.claim_pay_click(&aid_fr, &day, "EUR", 2_500, 10_000, 1),
             Err(StoreError::DailyCountCapExceeded { .. })

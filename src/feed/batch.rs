@@ -59,6 +59,18 @@ impl DiscoveryClient {
         &self,
         search_allowlist: &[String],
     ) -> Result<DiscoveryResult, FeedError> {
+        self.discover_for_account(search_allowlist, None).await
+    }
+
+    /// Like `discover`, checking `expected_account_fingerprint` IMMEDIATELY after parsing
+    /// `account_fingerprint` (before `searches`/`search_allowlist` validation) so an account
+    /// switch to a replacement account lacking allowlisted searches always triggers a fatal
+    /// `AccountFingerprintMismatch` rather than a transient `SchemaInvalid` error (R2-P1-02).
+    pub async fn discover_for_account(
+        &self,
+        search_allowlist: &[String],
+        expected_account_fingerprint: Option<&str>,
+    ) -> Result<DiscoveryResult, FeedError> {
         let url = self
             .base_url
             .join(&self.discovery_path)
@@ -114,6 +126,15 @@ impl DiscoveryClient {
                 )
             })?
             .to_string();
+
+        if let Some(expected) = expected_account_fingerprint {
+            if fp != expected {
+                return Err(FeedError::AccountFingerprintMismatch {
+                    expected: expected.to_string(),
+                    observed: fp,
+                });
+            }
+        }
 
         let entries = body
             .get("searches")
@@ -273,16 +294,46 @@ impl BatchFeedClient {
         }
         if status == StatusCode::GONE {
             let body: Option<Value> = resp.json().await.ok();
-            let reset_cursor = body
+            let detail = body
                 .as_ref()
-                .and_then(|b| b.pointer("/detail/reset_cursor").or_else(|| b.get("reset_cursor")))
-                .and_then(|v| v.as_str())
+                .and_then(|b| b.get("detail"))
+                .filter(|v| v.is_object())
+                .or(body.as_ref());
+            let search_id = detail.and_then(|d| {
+                d.get("search_id")
+                    .or_else(|| d.get("searchId"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    })
+            });
+            let requested_cursor = detail
+                .and_then(|d| {
+                    d.get("requested_cursor")
+                        .or_else(|| d.get("requestedCursor"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(String::from);
+            let oldest_cursor = detail
+                .and_then(|d| {
+                    d.get("oldest_cursor")
+                        .or_else(|| d.get("oldestCursor"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(String::from);
+            let reset_cursor = detail
+                .and_then(|d| {
+                    d.get("reset_cursor")
+                        .or_else(|| d.get("resetCursor"))
+                        .and_then(|v| v.as_str())
+                })
                 .unwrap_or("0-0")
                 .to_string();
             return Err(FeedError::CursorExpired {
-                search_id: None,
-                requested_cursor: None,
-                oldest_cursor: None,
+                search_id,
+                requested_cursor,
+                oldest_cursor,
                 reset_cursor,
             });
         }

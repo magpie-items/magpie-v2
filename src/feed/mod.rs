@@ -43,6 +43,8 @@ pub enum FeedError {
     SseUnsupported { status: u16 },
     #[error("unauthorized feed token (HTTP {status})")]
     Unauthorized { status: u16 },
+    #[error("discovery account_fingerprint mismatch (expected {expected}, got {observed})")]
+    AccountFingerprintMismatch { expected: String, observed: String },
     #[error("rate limited by feed (retry after {retry_after_secs}s)")]
     RateLimited { retry_after_secs: u64 },
     #[error("feed cursor expired (reset_cursor={reset_cursor})")]
@@ -854,6 +856,7 @@ pub async fn run_feed_with_fallback(
                     reset_cursor,
                     ..
                 }) => {
+                    last_event_id = None;
                     tracing::warn!(
                         search_id = ?search_id,
                         reset_cursor,
@@ -1029,6 +1032,26 @@ fn prune_cursors_to_search_ids(cursors: &mut HashMap<String, String>, search_ids
     cursors.retain(|k, _| active.contains(k));
 }
 
+async fn emit_fatal_feed_error(
+    tx: &tokio::sync::mpsc::Sender<FeedMessage>,
+    on_fatal: Option<&std::sync::Arc<dyn Fn(String) + Send + Sync>>,
+    msg: FeedMessage,
+) {
+    if let Some(cb) = on_fatal {
+        let err_text = match &msg {
+            FeedMessage::AuthFailed(s) | FeedMessage::AccountFingerprintMismatch(s) => s.clone(),
+            _ => String::new(),
+        };
+        if !err_text.is_empty() {
+            cb(err_text);
+        }
+        // Non-blocking: never stall behind a full event queue when disarming fail-closed (R2-P1-02)
+        let _ = tx.try_send(msg);
+    } else {
+        let _ = tx.send(msg).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_discovery(
     discovery_client: &batch::DiscoveryClient,
@@ -1038,13 +1061,15 @@ async fn sync_discovery(
     cursors: &mut HashMap<String, String>,
     last_discovery: &mut std::time::Instant,
     tx: &tokio::sync::mpsc::Sender<FeedMessage>,
+    on_fatal: Option<&std::sync::Arc<dyn Fn(String) + Send + Sync>>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> DiscoverySyncOutcome {
     let discover_res = tokio::select! {
         _ = wait_for_shutdown(shutdown) => {
             return DiscoverySyncOutcome::Shutdown;
         }
-        res = discovery_client.discover(search_allowlist) => res,
+        res = discovery_client
+            .discover_for_account(search_allowlist, Some(expected_account_fingerprint)) => res,
     };
 
     match discover_res {
@@ -1055,7 +1080,8 @@ async fn sync_discovery(
                     res.account_fingerprint
                 );
                 tracing::error!("{msg}");
-                let _ = tx.send(FeedMessage::AccountFingerprintMismatch(msg)).await;
+                emit_fatal_feed_error(tx, on_fatal, FeedMessage::AccountFingerprintMismatch(msg))
+                    .await;
                 return DiscoverySyncOutcome::FatalStop;
             }
             let prev_ids = search_ids.clone();
@@ -1067,18 +1093,24 @@ async fn sync_discovery(
             prune_cursors_to_search_ids(cursors, search_ids);
             *last_discovery = std::time::Instant::now();
             let changed = *search_ids != prev_ids || cursors.len() != prev_cursor_len;
-            let _ = tx
-                .send(FeedMessage::SearchesSynced {
-                    search_ids: search_ids.clone(),
-                    at: Utc::now(),
-                })
-                .await;
+            let _ = tx.try_send(FeedMessage::SearchesSynced {
+                search_ids: search_ids.clone(),
+                at: Utc::now(),
+            });
             DiscoverySyncOutcome::Synced { changed }
+        }
+        Err(FeedError::AccountFingerprintMismatch { expected, observed }) => {
+            let msg = format!(
+                "Discovery account_fingerprint mismatch (expected {expected}, got {observed})"
+            );
+            tracing::error!("{msg}");
+            emit_fatal_feed_error(tx, on_fatal, FeedMessage::AccountFingerprintMismatch(msg)).await;
+            DiscoverySyncOutcome::FatalStop
         }
         Err(FeedError::Unauthorized { status }) => {
             let msg = format!("Discovery bearer token rejected (HTTP {status})");
             tracing::error!("{msg}");
-            let _ = tx.send(FeedMessage::AuthFailed(msg)).await;
+            emit_fatal_feed_error(tx, on_fatal, FeedMessage::AuthFailed(msg)).await;
             DiscoverySyncOutcome::FatalStop
         }
         Err(FeedError::RateLimited { retry_after_secs }) => {
@@ -1106,11 +1138,50 @@ pub async fn run_feed_with_sync(
     discovery_path: String,
     search_allowlist: Vec<String>,
     expected_account_fingerprint: String,
+    search_ids: Vec<u64>,
+    cursors: HashMap<String, String>,
+    long_poll_seconds: u64,
+    discovery_refresh_seconds: u64,
+    tx: tokio::sync::mpsc::Sender<FeedMessage>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    run_feed_with_sync_and_fatal(
+        base_url,
+        bearer_token,
+        sse_path,
+        batch_path,
+        discovery_path,
+        search_allowlist,
+        expected_account_fingerprint,
+        search_ids,
+        cursors,
+        long_poll_seconds,
+        discovery_refresh_seconds,
+        tx,
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+/// Like `run_feed_with_sync`, accepting an immediate synchronous `on_fatal` callback invoked
+/// BEFORE any channel send on `AuthFailed` / `AccountFingerprintMismatch`, so a full event
+/// queue (e.g. while `PromptedPay` blocks the consumer) NEVER delays fail-closed disarm (R2-P1-02).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_feed_with_sync_and_fatal(
+    base_url: String,
+    bearer_token: String,
+    sse_path: String,
+    batch_path: String,
+    discovery_path: String,
+    search_allowlist: Vec<String>,
+    expected_account_fingerprint: String,
     mut search_ids: Vec<u64>,
     mut cursors: HashMap<String, String>,
     long_poll_seconds: u64,
     discovery_refresh_seconds: u64,
     tx: tokio::sync::mpsc::Sender<FeedMessage>,
+    on_fatal: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let all_active_searches = search_allowlist.is_empty();
@@ -1164,6 +1235,7 @@ pub async fn run_feed_with_sync(
                     &mut cursors,
                     &mut last_discovery,
                     &tx,
+                    on_fatal.as_ref(),
                     &mut shutdown,
                 )
                 .await
@@ -1184,16 +1256,17 @@ pub async fn run_feed_with_sync(
                 }
             }
 
-            let _ = tx.send(FeedMessage::TransportActive(FeedTransport::Sse)).await;
+            let _ = tx.try_send(FeedMessage::TransportActive(FeedTransport::Sse));
             let started = std::time::Instant::now();
             match sse_client
-                .stream_once_scoped(
-                    &search_ids,
+                .stream_once_synced(
+                    &mut search_ids,
                     &mut cursors,
                     &mut last_event_id,
                     &tx,
                     &mut shutdown,
                     all_active_searches,
+                    &search_allowlist,
                 )
                 .await
             {
@@ -1221,7 +1294,8 @@ pub async fn run_feed_with_sync(
                 Err(FeedError::Unauthorized { status }) => {
                     let msg = format!("Feed bearer token rejected (HTTP {status})");
                     tracing::error!("{msg}");
-                    let _ = tx.send(FeedMessage::AuthFailed(msg)).await;
+                    emit_fatal_feed_error(&tx, on_fatal.as_ref(), FeedMessage::AuthFailed(msg))
+                        .await;
                     break;
                 }
                 Err(FeedError::Http {
@@ -1241,6 +1315,7 @@ pub async fn run_feed_with_sync(
                         &mut cursors,
                         &mut last_discovery,
                         &tx,
+                        on_fatal.as_ref(),
                         &mut shutdown,
                     )
                     .await
@@ -1282,6 +1357,7 @@ pub async fn run_feed_with_sync(
                     reset_cursor,
                     ..
                 }) => {
+                    last_event_id = None;
                     tracing::warn!(
                         search_id = ?search_id,
                         reset_cursor,
@@ -1349,6 +1425,7 @@ pub async fn run_feed_with_sync(
                     &mut cursors,
                     &mut last_discovery,
                     &tx,
+                    on_fatal.as_ref(),
                     &mut shutdown,
                 )
                 .await
@@ -1369,9 +1446,7 @@ pub async fn run_feed_with_sync(
                 }
             }
 
-            let _ = tx
-                .send(FeedMessage::TransportActive(FeedTransport::BatchLongPoll))
-                .await;
+            let _ = tx.try_send(FeedMessage::TransportActive(FeedTransport::BatchLongPoll));
             let poll_res = tokio::select! {
                 _ = wait_for_shutdown(&mut shutdown) => break,
                 res = batch_client.poll(&search_ids, &cursors, "$") => res,
@@ -1403,17 +1478,16 @@ pub async fn run_feed_with_sync(
                             })
                             .await;
                     }
-                    let _ = tx
-                        .send(FeedMessage::Heartbeat {
-                            transport: FeedTransport::BatchLongPoll,
-                            at: Utc::now(),
-                        })
-                        .await;
+                    let _ = tx.try_send(FeedMessage::Heartbeat {
+                        transport: FeedTransport::BatchLongPoll,
+                        at: Utc::now(),
+                    });
                 }
                 Err(FeedError::Unauthorized { status }) => {
                     let msg = format!("Batch feed bearer token rejected (HTTP {status})");
                     tracing::error!("{msg}");
-                    let _ = tx.send(FeedMessage::AuthFailed(msg)).await;
+                    emit_fatal_feed_error(&tx, on_fatal.as_ref(), FeedMessage::AuthFailed(msg))
+                        .await;
                     break;
                 }
                 Err(FeedError::Http {
@@ -1432,6 +1506,7 @@ pub async fn run_feed_with_sync(
                         &mut cursors,
                         &mut last_discovery,
                         &tx,
+                        on_fatal.as_ref(),
                         &mut shutdown,
                     )
                     .await

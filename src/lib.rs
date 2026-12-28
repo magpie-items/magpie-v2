@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod feed;
 pub mod markets;
+pub mod mcp;
 pub mod rules;
 pub mod store;
 pub mod ui;

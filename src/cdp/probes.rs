@@ -367,18 +367,29 @@ const CHECKOUT_PROBE_BODY: &str = r#"
 "#;
 
 /// Read-only post-click reconciliation probe. Never clicks anything.
+/// Negative, pending, verification, and auth states ALWAYS take priority over success.
+/// Never treats `/orders/` URL alone as success without explicit confirmation evidence.
 const RECONCILE_PROBE_BODY: &str = r#"
 (function() {
   const url = location.href;
   const path = location.pathname.toLowerCase();
   const bodyText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 4000) : "");
+  const hasCaptcha = Boolean(document.querySelector('[data-testid="captcha"],[data-testid="captcha-challenge"],iframe[src*="captcha"]')) || /captcha|security check|verify you are human/i.test(bodyText);
+  const hasRateLimit = Boolean(document.querySelector('[data-testid="rate-limited"],[data-testid="too-many-requests"]')) || /too many requests|status\s*429\b/i.test(bodyText);
+  const hasVerification = Boolean(document.querySelector('[data-testid="purchase-verification"],[data-testid="payment-verification"],[data-testid="3ds-challenge"],[data-testid="identity-check"]')) || /3d secure|one[- ]time passcode|payment verification/i.test(bodyText) || path.includes("3ds") || path.includes("verification");
+  const hasPending = Boolean(document.querySelector('[data-testid="payment-pending"],[data-testid="order-processing"],[data-testid="purchase-processing"]')) || /payment (?:is )?pending|processing (?:your )?payment|authori[sz]ing (?:your )?payment|confirming (?:your )?payment/i.test(bodyText);
+  const hasFailed = Boolean(document.querySelector('[data-testid="payment-failed"],[data-testid="payment-error"],[data-testid="order-cancelled"],[data-testid="purchase-failed"]')) || /payment (?:was )?(?:failed|declined|rejected|cancelled|canceled|unsuccessful)|card (?:was )?declined|order (?:was )?(?:cancelled|canceled)|transaction (?:failed|declined)/i.test(bodyText);
+  const hasLogin = Boolean(document.querySelector('[data-testid="login-page"],[data-testid="login-form"]')) || path.endsWith("/login");
+  const hasSuccess = Boolean(document.querySelector('[data-testid="order-success"],[data-testid="purchase-confirmation"],[data-testid="order-confirmed"]')) || /order confirmed|purchase confirmed|thank you for your purchase/i.test(bodyText) || path.includes("order-confirm");
+
   let state = "unknown";
-  if (document.querySelector('[data-testid="captcha"],[data-testid="captcha-challenge"],iframe[src*="captcha"]') || /captcha|security check|verify you are human/i.test(bodyText)) state = "captcha";
-  else if (document.querySelector('[data-testid="rate-limited"],[data-testid="too-many-requests"]') || /too many requests|status\s*429\b/i.test(bodyText)) state = "rate_limited";
-  else if (document.querySelector('[data-testid="purchase-verification"],[data-testid="payment-verification"],[data-testid="3ds-challenge"],[data-testid="identity-check"]') || /3d secure|one[- ]time passcode|payment verification/i.test(bodyText) || path.includes("3ds") || path.includes("verification")) state = "verification_required";
-  else if (document.querySelector('[data-testid="order-success"],[data-testid="purchase-confirmation"],[data-testid="order-confirmed"]') || /order confirmed|purchase confirmed|thank you for your purchase/i.test(bodyText) || path.includes("/orders/") || path.includes("order-confirm")) state = "success";
-  else if (document.querySelector('[data-testid="payment-pending"],[data-testid="order-processing"],[data-testid="purchase-processing"]') || /payment (?:is )?pending|processing (?:your )?payment/i.test(bodyText)) state = "payment_pending";
-  else if (document.querySelector('[data-testid="login-page"],[data-testid="login-form"]') || path.endsWith("/login")) state = "login_required";
+  if (hasCaptcha) state = "captcha";
+  else if (hasRateLimit) state = "rate_limited";
+  else if (hasVerification) state = "verification_required";
+  else if (hasPending) state = "payment_pending";
+  else if (hasFailed) state = "payment_failed";
+  else if (hasLogin) state = "login_required";
+  else if (hasSuccess) state = "success";
 
   let orderId = null;
   for (const sel of ['[data-testid="order-id"]','[data-testid="order-number"]','[data-order-id]','[itemprop="orderNumber"]']) {
@@ -386,6 +397,12 @@ const RECONCILE_PROBE_BODY: &str = r#"
     if (!el) continue;
     const cand = (el.getAttribute("data-order-id") || el.getAttribute("content") || el.textContent || "").trim();
     if (/^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$/.test(cand)) { orderId = cand; break; }
+  }
+  if (!orderId) {
+    const pathMatch = location.pathname.match(/\/orders\/([A-Za-z0-9][A-Za-z0-9_-]{2,127})(?:\/|$)/i);
+    if (pathMatch && !/^(new|checkout|pending|verify|confirmation)$/i.test(pathMatch[1])) {
+      orderId = pathMatch[1];
+    }
   }
   const itemIds = [];
   const pushId = (raw) => {
@@ -409,6 +426,8 @@ pub fn probe_fingerprint() -> &'static str {
         h.update(LISTING_PROBE_BODY.as_bytes());
         h.update(b"|");
         h.update(CHECKOUT_PROBE_BODY.as_bytes());
+        h.update(b"|");
+        h.update(RECONCILE_PROBE_BODY.as_bytes());
         let hex = hex::encode(h.finalize());
         hex[..32].to_string()
     })

@@ -300,7 +300,12 @@ impl CdpExecutionEngine {
                     "success" if same_origin => {
                         let item_matched = raw.item_ids.len() == 1
                             && raw.item_ids[0] == expected_item_id;
-                        if item_matched {
+                        let has_order_id = raw
+                            .order_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|id| !id.is_empty());
+                        if item_matched && has_order_id {
                             return (
                                 ExecutionOutcome::SubmittedConfirmed,
                                 None,
@@ -308,8 +313,8 @@ impl CdpExecutionEngine {
                                 false,
                             );
                         }
-                        // Unverified/mismatched item on success page: keep polling until
-                        // identity appears or timeout -> fail-closed UnknownReconcile.
+                        // Unverified/mismatched item or missing order_id on success page:
+                        // keep polling until full proof appears or timeout -> UnknownReconcile.
                     }
                     "verification_required" => {
                         let _ = self.cdp.activate_target(target_id).await;
@@ -334,6 +339,14 @@ impl CdpExecutionEngine {
                             Some("rate_limited_after_pay_reconcile".to_string()),
                             raw.order_id,
                             true,
+                        );
+                    }
+                    "payment_failed" => {
+                        return (
+                            ExecutionOutcome::UnknownReconcile,
+                            Some("payment_failed_or_cancelled_reconcile".to_string()),
+                            raw.order_id,
+                            false,
                         );
                     }
                     "login_required" | "captcha" => {
@@ -717,14 +730,28 @@ impl ExecutionEngine for CdpExecutionEngine {
             );
         }
 
-        // Mandatory fresh checkout re-check + drift check right before CAS (in both PromptedPay & TurboAutoPay)
+        // Mandatory fresh checkout re-check + drift check + live runtime limit check right before CAS
+        let live_before_recheck = guard.live_limits();
+        if req.expected_price_minor > live_before_recheck.max_item_price_minor {
+            self.close_abandoned_tab(&tab.target_id).await;
+            return refused_report(
+                "item_price_exceeds_limit",
+                true,
+                Some(tab.target_id),
+                timings,
+            );
+        }
+        let effective_max_checkout_total = req
+            .max_checkout_total_minor
+            .min(live_before_recheck.max_checkout_total_minor);
+
         let final_checkout = match self
             .wait_and_verify_checkout(
                 &tab.session_id,
                 &req.market,
                 &req.item_id,
                 req.expected_price_minor,
-                req.max_checkout_total_minor,
+                effective_max_checkout_total,
                 true,
                 req.mode,
                 req.arm_epoch,
@@ -771,21 +798,50 @@ impl ExecutionEngine for CdpExecutionEngine {
             return refused_report(reason, true, Some(tab.target_id), timings);
         }
 
-        // ATOMIC SQLITE CAS CLAIM (cross-search click-once financial invariant!)
-        if let Err(err_reason) = guard.claim_pay_click(
+        // ATOMIC SQLITE CAS CLAIM coordinated under control + live limits lock (click-once invariant!)
+        let (_claim_token, _dispatch_guard) = match guard.claim_pay_click(
+            req.mode,
+            req.arm_epoch,
             &req.attempt_id,
-            &req.day_key,
             &final_checkout.currency,
+            req.expected_price_minor,
             final_checkout.total_minor,
+            effective_max_checkout_total,
             req.max_daily_spend_minor,
             req.max_daily_count,
         ) {
-            self.close_abandoned_tab(&tab.target_id).await;
-            return refused_report(&err_reason, true, Some(tab.target_id), timings);
+            Ok(v) => v,
+            Err(err_reason) => {
+                self.close_abandoned_tab(&tab.target_id).await;
+                return refused_report(&err_reason, true, Some(tab.target_id), timings);
+            }
+        };
+
+        // Record pre-dispatch intent in SQLite BEFORE the final authorization check (P3-06 / R2-P1-01)
+        if let Err(e) = guard.record_pay_dispatch_intent(&req.attempt_id) {
+            tracing::error!(
+                attempt_id = %req.attempt_id,
+                error = %e,
+                "failed to record pay dispatch intent; aborting fail-closed before click"
+            );
+            timings.completed_at_us = Some(now_us());
+            return ExecutionReport {
+                outcome: ExecutionOutcome::UnknownReconcile,
+                reason: Some(format!("pay_dispatch_intent_persist_failed:{e}")),
+                final_total_minor: Some(final_checkout.total_minor),
+                order_id: None,
+                crossed_checkout: true,
+                pay_claimed: true,
+                rate_limited: false,
+                retry_after_secs: None,
+                target_id: Some(tab.target_id),
+                timings,
+            };
         }
 
-        // Last nanosecond panic check after CAS, right before mousePressed + mouseReleased!
-        // `pay_claimed: true` ensures orchestrator transitions to UnknownReconcile (never orphans budget).
+        // FINAL SERIALIZED DISPATCH AUTHORIZATION immediately before browser Pay click!
+        // Catches panic, disarm, mode change, auth_error, 429 cooldown, active-claim integrity,
+        // and live per-item/checkout/daily limit tightening right before sending CDP click (R2-P1-01).
         if panic_flag.load(Ordering::Acquire) {
             return panicked_report(
                 "panic_after_cas_before_click",
@@ -796,14 +852,37 @@ impl ExecutionEngine for CdpExecutionEngine {
                 timings,
             );
         }
+        if let Err(stop) = guard.authorize_dispatch(
+            req.mode,
+            req.arm_epoch,
+            &req.attempt_id,
+            req.expected_price_minor,
+            final_checkout.total_minor,
+            effective_max_checkout_total,
+        ) {
+            timings.completed_at_us = Some(now_us());
+            return ExecutionReport {
+                outcome: ExecutionOutcome::UnknownReconcile,
+                reason: Some(format!("dispatch_aborted_after_cas_before_click:{stop}")),
+                final_total_minor: Some(final_checkout.total_minor),
+                order_id: None,
+                crossed_checkout: true,
+                pay_claimed: true,
+                rate_limited: false,
+                retry_after_secs: None,
+                target_id: Some(tab.target_id),
+                timings,
+            };
+        }
 
-        // Pipeline mousePressed + mouseReleased immediately!
+        // Dispatch mousePressed + mouseReleased immediately with zero intervening SQLite I/O!
         timings.pay_clicked_at_us = Some(now_us());
-        if let Err(e) = self
+        let click_res = self
             .cdp
             .press_and_release_click(&tab.session_id, final_checkout.pay_x, final_checkout.pay_y)
-            .await
-        {
+            .await;
+        guard.record_pay_dispatched(&req.attempt_id);
+        if let Err(e) = click_res {
             timings.completed_at_us = Some(now_us());
             return ExecutionReport {
                 outcome: ExecutionOutcome::UnknownReconcile,
@@ -832,8 +911,21 @@ impl ExecutionEngine for CdpExecutionEngine {
         if outcome == ExecutionOutcome::VerificationRequired
             && self.three_ds_action == ThreeDsAction::NewWindow
         {
-            // Keep the active 3DS tab untouched & focused (never navigate away from a bank POST
-            // session); surface a companion attention window pointing at local Control UI or notice.
+            // Keep the active 3DS tab untouched (never navigate away from a bank POST session)
+            // and open a dedicated NEW Chrome attention window (P3-04), then re-focus the 3DS tab.
+            if let Ok(notice_tid) = self.cdp.create_window_target("about:blank").await {
+                if let Ok(notice_sid) = self.cdp.attach_to_target(&notice_tid).await {
+                    let msg = serde_json::to_string(&format!(
+                        "Magpie v2: 3DS Bank Verification Required for item {} ({}). Complete verification in the active Vinted checkout tab, then reconcile in the Control UI.",
+                        req.item_id, req.market.code
+                    ))
+                    .unwrap_or_else(|_| "\"Magpie v2: 3DS Verification Required\"".to_string());
+                    let expr = format!(
+                        "(function(){{document.title='Magpie v2 - 3DS Verification Required';document.body.style.cssText='background:#111;color:#fde68a;font:18px/1.5 monospace;padding:32px';document.body.textContent={msg};}})()"
+                    );
+                    let _ = self.cdp.evaluate_json::<serde_json::Value>(&notice_sid, &expr, false).await;
+                }
+            }
             let _ = self.cdp.activate_target(&tab.target_id).await;
         }
         timings.completed_at_us = Some(now_us());

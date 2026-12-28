@@ -1,0 +1,259 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version tag label for dry-run archive naming (e.g. v2.0.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify (Test & Clippy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.97.1"
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  build:
+    name: Build (${{ matrix.asset_suffix }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset_suffix: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            binary_name: magpie-v2
+          - asset_suffix: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            binary_name: magpie-v2
+          - asset_suffix: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            binary_name: magpie-v2
+          - asset_suffix: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            binary_name: magpie-v2.exe
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="dev-${GITHUB_SHA:0:7}"
+          fi
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.97.1"
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.asset_suffix }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${TARGET}"
+
+      - name: Package tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          set -euo pipefail
+          BIN_PATH="target/${TARGET}/release/${BINARY_NAME}"
+          test -x "${BIN_PATH}"
+          "${BIN_PATH}" --version
+          file "${BIN_PATH}"
+          case "${TARGET}" in
+            x86_64-apple-darwin)
+              file "${BIN_PATH}" | grep -q "x86_64"
+              ;;
+            aarch64-apple-darwin)
+              file "${BIN_PATH}" | grep -q "arm64"
+              ;;
+            x86_64-unknown-linux-gnu)
+              file "${BIN_PATH}" | grep -q "x86-64"
+              ;;
+          esac
+
+          ARCHIVE_BASENAME="magpie-v2-${TAG}-${ASSET_SUFFIX}"
+          ARCHIVE_NAME="${ARCHIVE_BASENAME}.tar.gz"
+          STAGE_DIR="dist/${ARCHIVE_BASENAME}"
+
+          rm -rf dist
+          mkdir -p "${STAGE_DIR}"
+          cp "${BIN_PATH}" "${STAGE_DIR}/${BINARY_NAME}"
+          chmod +x "${STAGE_DIR}/${BINARY_NAME}"
+          cp config.example.json README.md LICENSE SECURITY.md "${STAGE_DIR}/"
+
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE_NAME}" "${ARCHIVE_BASENAME}"
+          ls -lh "dist/${ARCHIVE_NAME}"
+
+      - name: Package zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $binPath = "target/$($env:TARGET)/release/$($env:BINARY_NAME)"
+          if (-not (Test-Path $binPath)) {
+            throw "Expected binary not found at $binPath"
+          }
+          & $binPath --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Binary version check failed"
+          }
+
+          $archiveBasename = "magpie-v2-$($env:TAG)-$($env:ASSET_SUFFIX)"
+          $archiveName = "$archiveBasename.zip"
+          $stageDir = Join-Path "dist" $archiveBasename
+
+          if (Test-Path "dist") {
+            Remove-Item -Recurse -Force "dist"
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item $binPath (Join-Path $stageDir $env:BINARY_NAME)
+          foreach ($file in @("config.example.json", "README.md", "LICENSE", "SECURITY.md")) {
+            Copy-Item $file (Join-Path $stageDir $file)
+          }
+
+          Compress-Archive -Path $stageDir -DestinationPath "dist/$archiveName" -Force
+          Get-Item "dist/$archiveName" | Format-List Name, Length
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: dist/magpie-v2-${{ steps.tag.outputs.tag }}-${{ matrix.asset_suffix }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          export LC_ALL=C
+          shopt -s nullglob
+          assets=(magpie-v2-*.tar.gz magpie-v2-*.zip)
+          if [[ "${#assets[@]}" -ne 4 ]]; then
+            echo "Expected 4 release archives, found ${#assets[@]}:" >&2
+            printf '  %s\n' "${assets[@]}" >&2
+            exit 1
+          fi
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Detect prerelease tag
+        id: release_meta
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Magpie v2 ${{ github.ref_name }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/magpie-v2-*.tar.gz
+            release-assets/magpie-v2-*.zip
+            release-assets/SHA256SUMS.txt

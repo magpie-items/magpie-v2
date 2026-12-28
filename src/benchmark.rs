@@ -357,15 +357,6 @@ pub async fn run_synthetic_benchmark(
 
     let store = Store::open_in_memory()?;
     let uk = get_market("UK").unwrap();
-    store.record_doctor_pass(&DoctorPass {
-        market: "UK".to_string(),
-        tool_version: TOOL_VERSION.to_string(),
-        probe_fingerprint: probe_fingerprint().to_string(),
-        labels_hash: uk.labels_hash(),
-        hold_passed: true,
-        pay_passed: true,
-        verified_at: Utc::now().to_rfc3339(),
-    })?;
 
     let mut searches = HashMap::new();
     searches.insert(
@@ -427,6 +418,19 @@ pub async fn run_synthetic_benchmark(
         ui: UiConfig::default(),
         storage: StorageConfig::default(),
     };
+
+    store.record_doctor_pass_for_profile(
+        &cfg.doctor_profile_key(),
+        &DoctorPass {
+            market: "UK".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
+            probe_fingerprint: probe_fingerprint().to_string(),
+            labels_hash: uk.labels_hash(),
+            hold_passed: true,
+            pay_passed: true,
+            verified_at: Utc::now().to_rfc3339(),
+        },
+    )?;
 
     let compiled = CompiledEngine::compile(&cfg.purchase, &[], &registry)?;
     let executor = Arc::new(CdpExecutionEngine::new(cdp, tab_pool).with_timings(1, 500, 1_000));

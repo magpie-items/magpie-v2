@@ -10,12 +10,15 @@
 //! - Zero `innerHTML` string interpolation & zero inline `onclick="..."` handlers — all DOM nodes
 //!   constructed safely via `document.createElement`, `.textContent`, and `addEventListener`.
 
-use crate::config::ExecutionMode;
+use crate::config::{
+    validate_ui_token, ExecutionMode, RuntimeLimits, RuntimeLimitsPatch,
+};
 use crate::engine::Orchestrator;
 use crate::feed::push_orders_to_reselling_v3;
+use crate::mcp::{handle_mcp_request, McpHttpResponse, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::store::{ExportedOrder, SavedReplyTemplate};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -37,6 +40,7 @@ use uuid::Uuid;
 struct UiState {
     orch: Arc<Orchestrator>,
     ui_token: Arc<String>,
+    mcp_token: Arc<String>,
     expected_port: Option<u16>,
     rendered_html: Arc<String>,
 }
@@ -92,6 +96,16 @@ fn extract_query_token(query: Option<&str>) -> Option<&str> {
     None
 }
 
+fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
 async fn security_guard_middleware(
     State(state): State<UiState>,
     req: Request,
@@ -128,21 +142,33 @@ async fn security_guard_middleware(
         }
     }
 
-    // 3. Per-process UI token required on every `/api/*` endpoint
+    // 3. Strictly scoped per-process credentials (R2-P1-06):
+    //    - `/api/*` requires the human Control UI token (`ui_token`); MCP tokens are rejected.
+    //    - `/mcp` requires the separate scoped MCP token (`mcp_token`).
     let path = req.uri().path();
     if path.starts_with("/api/") {
         let header_tok = req
             .headers()
             .get("x-magpie-ui-token")
             .and_then(|v| v.to_str().ok());
+        let bearer_tok = extract_bearer_token(req.headers());
         // EventSource cannot send custom headers, so allow `?token=` ONLY on GET /api/events
-        let sse_query_tok = if path == "/api/events" {
+        let sse_query_tok = if req.method() == Method::GET && path == "/api/events" {
             extract_query_token(req.uri().query())
         } else {
             None
         };
-        let authorized = header_tok
-            .or(sse_query_tok)
+        let candidate = header_tok.or(bearer_tok).or(sse_query_tok);
+        if candidate.is_some_and(|t| token_matches(t, &state.mcp_token))
+            && !candidate.is_some_and(|t| token_matches(t, &state.ui_token))
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "mcp_token_cannot_access_human_api" })),
+            )
+                .into_response();
+        }
+        let authorized = candidate
             .map(|t| token_matches(t, &state.ui_token))
             .unwrap_or(false);
         if !authorized {
@@ -152,18 +178,37 @@ async fn security_guard_middleware(
             )
                 .into_response();
         }
+    } else if path == "/mcp" {
+        let header_tok = req
+            .headers()
+            .get("x-magpie-mcp-token")
+            .and_then(|v| v.to_str().ok());
+        let bearer_tok = extract_bearer_token(req.headers());
+        let authorized = header_tok
+            .or(bearer_tok)
+            .map(|t| token_matches(t, &state.mcp_token))
+            .unwrap_or(false);
+        if !authorized {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "mcp_token_required" })),
+            )
+                .into_response();
+        }
     }
 
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
-    headers.insert(
-        "x-frame-options",
-        HeaderValue::from_static("DENY"),
-    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     headers.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(
+        "referrer-policy",
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(
@@ -173,20 +218,40 @@ async fn security_guard_middleware(
     resp
 }
 
-/// Builds the hardened Control UI router and returns `(Router, ui_token)`.
-pub fn ui_router_with_port(orch: Arc<Orchestrator>, expected_port: Option<u16>) -> (Router, String) {
-    let token = generate_ui_token();
-    let rendered = DASHBOARD_HTML.replace("__MAGPIE_UI_TOKEN__", &token);
+/// Builds the hardened Control UI + Local Control API + Local MCP router with
+/// strictly separate credentials: `(Router, ui_token, mcp_token)` (R2-P1-06).
+pub fn ui_router_with_tokens(
+    orch: Arc<Orchestrator>,
+    expected_port: Option<u16>,
+    explicit_ui_token: Option<String>,
+    explicit_mcp_token: Option<String>,
+) -> (Router, String, String) {
+    let ui_token = explicit_ui_token
+        .and_then(|t| validate_ui_token(&t).ok())
+        .unwrap_or_else(generate_ui_token);
+    let mut mcp_token = explicit_mcp_token
+        .and_then(|t| validate_ui_token(&t).ok())
+        .unwrap_or_else(generate_ui_token);
+    if token_matches(&mcp_token, &ui_token) {
+        mcp_token = generate_ui_token();
+    }
+    // NEVER embed credentials in unauthenticated `GET /` HTML (R2-P1-06).
     let state = UiState {
         orch,
-        ui_token: Arc::new(token.clone()),
+        ui_token: Arc::new(ui_token.clone()),
+        mcp_token: Arc::new(mcp_token.clone()),
         expected_port,
-        rendered_html: Arc::new(rendered),
+        rendered_html: Arc::new(DASHBOARD_HTML.to_string()),
     };
 
     let router = Router::new()
         .route("/", get(index_html))
+        .route("/mcp", post(post_mcp))
         .route("/api/status", get(get_status))
+        .route("/api/config/public", get(get_public_config))
+        .route("/api/limits", get(get_limits).post(post_limits))
+        .route("/api/holds", get(get_holds))
+        .route("/api/unsettled", get(get_unsettled))
         .route("/api/telemetry/7d", get(get_seven_day_telemetry))
         .route("/api/latency", get(get_latency))
         .route("/api/attempts", get(get_attempts))
@@ -207,28 +272,136 @@ pub fn ui_router_with_port(orch: Arc<Orchestrator>, expected_port: Option<u16>) 
         .route("/api/cooldown/clear", post(post_clear_cooldown))
         .route("/api/approve/{attempt_id}", post(post_approve))
         .route("/api/reconcile/{attempt_id}", post(post_reconcile))
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_guard_middleware,
         ))
         .with_state(state);
 
-    (router, token)
+    (router, ui_token, mcp_token)
+}
+
+/// Builds the hardened Control UI + Local Control API router and returns `(Router, ui_token)`.
+pub fn ui_router_with_options(
+    orch: Arc<Orchestrator>,
+    expected_port: Option<u16>,
+    explicit_token: Option<String>,
+) -> (Router, String) {
+    let (router, ui_token, _mcp_token) =
+        ui_router_with_tokens(orch, expected_port, explicit_token, None);
+    (router, ui_token)
+}
+
+/// Builds the hardened Control UI router and returns `(Router, ui_token)`.
+pub fn ui_router_with_port(orch: Arc<Orchestrator>, expected_port: Option<u16>) -> (Router, String) {
+    ui_router_with_options(orch, expected_port, None)
 }
 
 pub fn ui_router(orch: Arc<Orchestrator>) -> (Router, String) {
-    ui_router_with_port(orch, None)
+    ui_router_with_options(orch, None, None)
 }
 
 async fn index_html(State(state): State<UiState>) -> Html<String> {
     Html((*state.rendered_html).clone())
 }
 
+async fn post_mcp(
+    State(state): State<UiState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.orch.config.ui.mcp_enabled {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "mcp_disabled_in_config" })),
+        )
+            .into_response();
+    }
+    // MCP 2025-06-18 Streamable HTTP spec: reject unsupported MCP-Protocol-Version header with HTTP 400 (P2-11)
+    if let Some(proto_hdr) = headers.get("mcp-protocol-version") {
+        let valid = proto_hdr
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .is_some_and(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(&v));
+        if !valid {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "unsupported_mcp_protocol_version",
+                    "supported": SUPPORTED_PROTOCOL_VERSIONS
+                })),
+            )
+                .into_response();
+        }
+    }
+    match handle_mcp_request(&state.orch, body).await {
+        McpHttpResponse::Accepted => StatusCode::ACCEPTED.into_response(),
+        McpHttpResponse::Json(val) => (StatusCode::OK, Json(val)).into_response(),
+    }
+}
+
 async fn get_status(State(state): State<UiState>) -> Json<Value> {
     Json(json!(state.orch.snapshot()))
 }
 
+async fn get_public_config(State(state): State<UiState>) -> Json<Value> {
+    Json(state.orch.public_config_json())
+}
+
+async fn get_limits(State(state): State<UiState>) -> Json<Value> {
+    Json(json!({
+        "limits": state.orch.current_limits(),
+        "config_baseline_limits": state.orch.initial_limits(),
+        "hard_ceilings": RuntimeLimits::hard_ceilings_json(),
+    }))
+}
+
+async fn post_limits(
+    State(state): State<UiState>,
+    Json(patch): Json<RuntimeLimitsPatch>,
+) -> (StatusCode, Json<Value>) {
+    match state.orch.update_limits(patch) {
+        Ok(limits) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "limits": limits,
+                "hard_ceilings": RuntimeLimits::hard_ceilings_json(),
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn get_holds(State(state): State<UiState>) -> Json<Value> {
+    let limits = state.orch.current_limits();
+    let active_holds = state.orch.active_holds();
+    let closing_holds = state.orch.closing_holds();
+    Json(json!({
+        "count": active_holds.len(),
+        "closing_count": closing_holds.len(),
+        "max_active_holds": limits.max_active_holds,
+        "hold_ttl_seconds": limits.hold_ttl_seconds,
+        "active_holds": active_holds,
+        "closing_holds": closing_holds,
+    }))
+}
+
+async fn get_unsettled(State(state): State<UiState>) -> Json<Value> {
+    match state.orch.store.list_unsettled_attempts() {
+        Ok(attempts) => Json(json!({ "count": attempts.len(), "attempts": attempts })),
+        Err(e) => Json(json!({ "error": e.to_string() })),
+    }
+}
+
 async fn get_seven_day_telemetry(State(state): State<UiState>) -> Json<Value> {
+    let limits = state.orch.current_limits();
     let primary_cur = state
         .orch
         .registry
@@ -239,8 +412,8 @@ async fn get_seven_day_telemetry(State(state): State<UiState>) -> Json<Value> {
     match state.orch.store.seven_day_summary(
         Utc::now(),
         primary_cur,
-        state.orch.rules.max_daily_spend_minor(),
-        state.orch.rules.max_daily_count(),
+        limits.max_daily_spend_minor,
+        limits.max_daily_count,
     ) {
         Ok(summary) => Json(json!(summary)),
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -461,8 +634,8 @@ async fn post_arm(
 }
 
 async fn post_disarm(State(state): State<UiState>) -> Json<Value> {
-    state.orch.disarm("operator_ui");
-    Json(json!({ "ok": true }))
+    let in_flight = state.orch.disarm("operator_ui");
+    Json(json!({ "ok": true, "in_flight_pay_dispatches": in_flight }))
 }
 
 #[derive(Deserialize)]
@@ -501,13 +674,22 @@ async fn post_panic(
 
 async fn post_clear_panic(State(state): State<UiState>) -> Json<Value> {
     state.orch.clear_panic();
-    Json(json!({ "ok": true, "panic_active": false }))
+    let snap = state.orch.snapshot();
+    Json(json!({
+        "ok": true,
+        "panic_active": snap.panic_active,
+        "armed": snap.armed
+    }))
 }
 
-async fn post_clear_cooldown(State(state): State<UiState>) -> Json<Value> {
-    let _ = state.orch.store.clear_rate_limit_cooldown();
-    let _ = state.orch.store.reset_consecutive_failures();
-    Json(json!({ "ok": true }))
+async fn post_clear_cooldown(State(state): State<UiState>) -> (StatusCode, Json<Value>) {
+    match state.orch.clear_cooldown() {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -561,9 +743,13 @@ async fn post_hold_release(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReconcilePayload {
     confirmed_paid: bool,
     order_id: Option<String>,
+    #[serde(alias = "actual_total_minor")]
+    final_total_minor: Option<i64>,
+    paid_day_key: Option<String>,
 }
 
 async fn post_reconcile(
@@ -571,11 +757,13 @@ async fn post_reconcile(
     Path(attempt_id): Path<String>,
     Json(body): Json<ReconcilePayload>,
 ) -> (StatusCode, Json<Value>) {
-    match state
-        .orch
-        .store
-        .reconcile_attempt(&attempt_id, body.confirmed_paid, body.order_id.as_deref())
-    {
+    match state.orch.reconcile_attempt_detailed(
+        &attempt_id,
+        body.confirmed_paid,
+        body.order_id.as_deref(),
+        body.final_total_minor,
+        body.paid_day_key.as_deref(),
+    ) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(crate::store::StoreError::InvalidReconcileState(msg)) => (
             StatusCode::BAD_REQUEST,
@@ -640,8 +828,17 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <button class="panic-btn" id="btn-panic">STOP EVERYTHING</button>
   </div>
 
+  <div class="card" id="auth-bar" style="display:flex;gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap">
+    <span class="label">Control UI Token</span>
+    <input id="ui-token-input" type="password" placeholder="Paste token from .magpie-v2-api.token" style="flex:1;min-width:260px" />
+    <button class="primary" id="btn-unlock">Unlock Console</button>
+    <span id="auth-status" style="color:var(--muted);font-size:12px">Locked</span>
+  </div>
+
   <div class="banner err" id="err-banner"><span id="err"></span><button id="btn-err-dismiss">Dismiss</button></div>
+  <div class="banner warn" id="inflight-banner"><span id="inflight-text"></span><button id="btn-inflight-dismiss">Dismiss</button></div>
   <div class="banner warn" id="unsettled-banner"><span id="unsettled-text"></span></div>
+  <div id="unsettled-panel"></div>
   <div class="banner err" id="threeds-banner"><span id="threeds-text"></span><button id="btn-threeds-dismiss">Acknowledge</button></div>
 
   <div class="card bar-7d" id="bar-7d">
@@ -721,10 +918,76 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   </div>
 
 <script>
-const UI_TOKEN = "__MAGPIE_UI_TOKEN__";
+let UI_TOKEN = "";
 const fmtMoney = (m, c) => m == null ? "—" : `${(m/100).toFixed(2)} ${c||""}`;
 let chimeEnabled = true;
 let savedReplies = [];
+let eventSource = null;
+const reconcileDrafts = new Map();
+
+function initTokenFromSessionOrFragment() {
+  try {
+    const hash = window.location.hash || "";
+    const m = hash.match(/(?:^#|&)token=([^&]+)/);
+    if (m && m[1]) {
+      UI_TOKEN = decodeURIComponent(m[1]).trim();
+      sessionStorage.setItem("magpie_ui_token", UI_TOKEN);
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    } else {
+      UI_TOKEN = (sessionStorage.getItem("magpie_ui_token") || "").trim();
+    }
+  } catch {}
+  updateAuthBar();
+}
+
+function updateAuthBar() {
+  const statusEl = document.getElementById("auth-status");
+  if (UI_TOKEN) {
+    statusEl.textContent = "Unlocked (session memory)";
+    statusEl.style.color = "var(--green)";
+  } else {
+    statusEl.textContent = "Locked — paste token from .magpie-v2-api.token";
+    statusEl.style.color = "var(--amber)";
+  }
+}
+
+function connectEventStream() {
+  if (!UI_TOKEN) return;
+  if (eventSource) {
+    try { eventSource.close(); } catch {}
+    eventSource = null;
+  }
+  try {
+    eventSource = new EventSource(`/api/events?token=${encodeURIComponent(UI_TOKEN)}`);
+    eventSource.onmessage = () => refresh();
+    eventSource.addEventListener("three_ds_challenge", (ev) => {
+      try {
+        const data = JSON.parse(ev.data || "{}");
+        const p = data.payload || {};
+        document.getElementById("threeds-text").textContent = `3DS BANK CHECK REQUIRED: ${p.title || p.item_id || "Order"} (${fmtMoney(p.final_total_minor, p.currency)}) — complete verification in Chrome, then reconcile below.`;
+        document.getElementById("threeds-banner").classList.add("show");
+        if (p.audio_chime !== false) playThreeDsChime();
+      } catch {}
+      refresh();
+    });
+    ["attempt_completed","panic","armed","disarmed","approval_requested","rate_limit_cooldown","hold_opened","hold_released","searches_synced","limits_updated","attempt_reconciled","persistence_error"].forEach(ev => eventSource.addEventListener(ev, () => refresh()));
+  } catch {}
+}
+
+document.getElementById("btn-unlock").addEventListener("click", () => {
+  const val = document.getElementById("ui-token-input").value.trim();
+  if (!val) return;
+  UI_TOKEN = val;
+  document.getElementById("ui-token-input").value = "";
+  try { sessionStorage.setItem("magpie_ui_token", UI_TOKEN); } catch {}
+  updateAuthBar();
+  connectEventStream();
+  loadReplies();
+  refresh();
+});
+document.getElementById("btn-inflight-dismiss").addEventListener("click", () => {
+  document.getElementById("inflight-banner").classList.remove("show");
+});
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -800,7 +1063,11 @@ document.getElementById("btn-arm").addEventListener("click", async () => {
   refresh();
 });
 document.getElementById("btn-disarm").addEventListener("click", async () => {
-  await api("/api/disarm", "POST");
+  const res = await api("/api/disarm", "POST");
+  if (res.ok && res.data && (res.data.in_flight_pay_dispatches || 0) > 0) {
+    document.getElementById("inflight-text").textContent = `WARNING: ${res.data.in_flight_pay_dispatches} payment dispatch(es) were already past cancellation when disarm completed. Check Chrome and reconcile below.`;
+    document.getElementById("inflight-banner").classList.add("show");
+  }
   refresh();
 });
 document.getElementById("btn-clear-panic").addEventListener("click", async () => {
@@ -904,12 +1171,78 @@ async function refresh() {
   const lat = latRes.data;
   const att = attRes.data;
 
-  document.getElementById("meta").textContent = `v${st.tool_version} · profile ${st.active_profile} (127.0.0.1:${st.debug_port}) · 3DS ${st.three_ds_action} · markets: ${(st.markets||[]).join(",")}`;
+  document.getElementById("meta").textContent = `v${st.tool_version} · profile ${st.active_profile} (127.0.0.1:${st.debug_port}) · 3DS ${st.three_ds_action} · MCP ${st.mcp_enabled ? "ON" : "OFF"} · markets: ${(st.markets||[]).join(",")}`;
 
   const unBanner = document.getElementById("unsettled-banner");
-  if ((st.unsettled_payments || 0) > 0) {
-    document.getElementById("unsettled-text").textContent = `${st.unsettled_payments} unsettled payment(s) require reconciliation below before buying can arm again.`;
+  const unPanel = document.getElementById("unsettled-panel");
+  unPanel.replaceChildren();
+  const unsettledRows = st.unsettled_attempts || [];
+  if ((st.unsettled_payments || 0) > 0 || unsettledRows.length > 0) {
+    document.getElementById("unsettled-text").textContent = `${st.unsettled_payments || unsettledRows.length} unsettled payment(s) require reconciliation below before buying can arm again.`;
     unBanner.classList.add("show");
+    if (unsettledRows.length > 0) {
+      const wrap = el("div", null, "card");
+      wrap.style.borderColor = "var(--amber)";
+      wrap.style.marginBottom = "14px";
+      wrap.appendChild(el("div", `Unsettled Payments Requiring Reconciliation (${unsettledRows.length})`, "label"));
+      for (const u of unsettledRows) {
+        const row = el("div", null, "reply-row");
+        const info = document.createElement("div");
+        info.appendChild(el("strong", `[${u.market}] ${u.title || u.item_id} (${u.state}) — ${fmtMoney(u.final_total_minor != null ? u.final_total_minor : u.item_price_minor, u.currency)}`));
+        const sub = el("div", `Attempt ${u.attempt_id.slice(0, 8)} · Item #${u.item_id} · Reason: ${u.reason || "—"}`);
+        sub.style.color = "var(--muted)";
+        sub.style.fontSize = "12px";
+        info.appendChild(sub);
+        row.appendChild(info);
+        const acts = document.createElement("div");
+        acts.style.display = "flex";
+        acts.style.gap = "6px";
+        acts.style.alignItems = "center";
+        const amtInput = document.createElement("input");
+        amtInput.placeholder = "Actual total (minor)";
+        amtInput.style.width = "145px";
+        if (reconcileDrafts.has(u.attempt_id)) {
+          amtInput.value = reconcileDrafts.get(u.attempt_id);
+        } else if (u.final_total_minor != null) {
+          amtInput.value = String(u.final_total_minor);
+        }
+        amtInput.addEventListener("input", () => {
+          reconcileDrafts.set(u.attempt_id, amtInput.value);
+        });
+        const bPaid = el("button", "Paid", "primary");
+        bPaid.addEventListener("click", async () => {
+          const rawAmt = amtInput.value.trim();
+          const payload = { confirmed_paid: true };
+          if (rawAmt !== "") {
+            if (!/^\d+$/.test(rawAmt)) {
+              showError("Actual total must be a whole integer in minor units (e.g. 2469)");
+              return;
+            }
+            const parsedAmt = Number(rawAmt);
+            if (!Number.isSafeInteger(parsedAmt) || parsedAmt <= 0) {
+              showError("Actual total must be a positive integer in minor units");
+              return;
+            }
+            payload.final_total_minor = parsedAmt;
+          }
+          const r = await api(`/api/reconcile/${encodeURIComponent(u.attempt_id)}`, "POST", payload);
+          if (r.ok) reconcileDrafts.delete(u.attempt_id);
+          refresh();
+        });
+        const bNot = el("button", "Not Paid");
+        bNot.addEventListener("click", async () => {
+          const r = await api(`/api/reconcile/${encodeURIComponent(u.attempt_id)}`, "POST", { confirmed_paid: false });
+          if (r.ok) reconcileDrafts.delete(u.attempt_id);
+          refresh();
+        });
+        acts.appendChild(amtInput);
+        acts.appendChild(bPaid);
+        acts.appendChild(bNot);
+        row.appendChild(acts);
+        wrap.appendChild(row);
+      }
+      unPanel.appendChild(wrap);
+    }
   } else {
     unBanner.classList.remove("show");
   }
@@ -921,7 +1254,7 @@ async function refresh() {
   const p50Chk = sd.p50_ingest_to_checkout_ms != null ? `${Number(sd.p50_ingest_to_checkout_ms).toFixed(1)}ms chk` : "—";
   const p50Pay = sd.p50_ingest_to_pay_ms != null ? `${Number(sd.p50_ingest_to_pay_ms).toFixed(1)}ms pay` : "—";
   document.getElementById("sd-p50").textContent = `p50: ${p50Chk} / ${p50Pay}`;
-  document.getElementById("sd-spend").textContent = `7d Spend: ${fmtMoney(sd.spend_7d_minor || 0, sd.currency)} (today ${fmtMoney(sd.spend_today_minor || 0, sd.currency)} / ${fmtMoney(sd.daily_cap_minor || 0, sd.currency)})`;
+  document.getElementById("sd-spend").textContent = `7d Committed: ${fmtMoney(sd.spend_7d_minor || 0, sd.currency)} (today ${fmtMoney(sd.spend_today_committed_minor || 0, sd.currency)} + res ${fmtMoney(sd.spend_today_reserved_minor || 0, sd.currency)} / ${fmtMoney(sd.daily_cap_minor || 0, sd.currency)})`;
 
   const docNode = document.getElementById("sd-doctor");
   docNode.replaceChildren();
@@ -1051,24 +1384,13 @@ async function refresh() {
   }
 }
 
-loadReplies();
-refresh();
-setInterval(refresh, 2000);
-try {
-  const es = new EventSource(`/api/events?token=${encodeURIComponent(UI_TOKEN)}`);
-  es.onmessage = () => refresh();
-  es.addEventListener("three_ds_challenge", (ev) => {
-    try {
-      const data = JSON.parse(ev.data || "{}");
-      const p = data.payload || {};
-      document.getElementById("threeds-text").textContent = `3DS BANK CHECK REQUIRED: ${p.title || p.item_id || "Order"} (${fmtMoney(p.final_total_minor, p.currency)}) — complete verification in Chrome, then reconcile below.`;
-      document.getElementById("threeds-banner").classList.add("show");
-      if (p.audio_chime !== false) playThreeDsChime();
-    } catch {}
-    refresh();
-  });
-  ["attempt_completed","panic","armed","disarmed","approval_requested","rate_limit_cooldown","hold_opened","hold_released","searches_synced"].forEach(ev => es.addEventListener(ev, () => refresh()));
-} catch {}
+initTokenFromSessionOrFragment();
+if (UI_TOKEN) {
+  connectEventStream();
+  loadReplies();
+  refresh();
+}
+setInterval(() => { if (UI_TOKEN) refresh(); }, 2000);
 </script>
 </body>
 </html>

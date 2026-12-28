@@ -10,7 +10,7 @@ pub mod executor;
 pub mod probes;
 pub mod tab_pool;
 
-use crate::config::ExecutionMode;
+use crate::config::{ExecutionMode, RuntimeLimits};
 use crate::markets::MarketProfile;
 use crate::store::PayClaimToken;
 use async_trait::async_trait;
@@ -19,6 +19,31 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::oneshot;
+
+/// RAII guard tracking an in-flight post-CAS payment dispatch (releases tracking on drop).
+pub struct PayDispatchGuard {
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PayDispatchGuard {
+    pub fn from_release(f: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            on_drop: Some(Box::new(f)),
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self { on_drop: None }
+    }
+}
+
+impl Drop for PayDispatchGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.on_drop.take() {
+            release();
+        }
+    }
+}
 
 /// Request passed into any `ExecutionEngine` implementation.
 #[derive(Debug, Clone)]
@@ -45,16 +70,51 @@ pub trait ExecutionGuard: Send + Sync {
     /// Returns `Some(reason)` if execution MUST abort right now (including arm-epoch mismatch or DB error).
     fn stop_reason(&self, mode: ExecutionMode, expected_epoch: u64) -> Option<&'static str>;
 
-    /// Atomic SQLite CAS pay-click claim (click-once financial invariant).
+    /// Fast in-memory-only post-CAS pre-dispatch check (panic, arm epoch, armed window, mode, PAY phrase)
+    /// without re-querying SQLite unsettled count (since this attempt itself is now `pay_claimed`).
+    fn control_stop_reason_fast(
+        &self,
+        mode: ExecutionMode,
+        expected_epoch: u64,
+    ) -> Option<&'static str>;
+
+    /// Reads the live runtime spend/pacing/hold limits (reflecting mid-flight limit reductions).
+    fn live_limits(&self) -> RuntimeLimits;
+
+    /// Atomic SQLite CAS pay-click claim coordinated under the control + limits lock so no
+    /// disarm, mode switch, panic, or limit reduction can race with payment authorization.
+    #[allow(clippy::too_many_arguments)]
     fn claim_pay_click(
         &self,
+        mode: ExecutionMode,
+        expected_epoch: u64,
         attempt_id: &str,
-        day_key: &str,
         currency: &str,
+        expected_item_price_minor: i64,
         final_total_minor: i64,
+        max_checkout_total_minor: i64,
         max_daily_spend_minor: i64,
         max_daily_count: u32,
-    ) -> Result<PayClaimToken, String>;
+    ) -> Result<(PayClaimToken, PayDispatchGuard), String>;
+
+    /// Final lock-serialized dispatch gate run immediately before the irrevocable browser Pay
+    /// command. Validates panic, arm epoch, armed window, mode, auth_error, in-memory 429 cooldown,
+    /// active pay-claim ownership, and live per-item/checkout/daily RuntimeLimits (R2-P1-01 / R2-P2-09).
+    fn authorize_dispatch(
+        &self,
+        mode: ExecutionMode,
+        expected_epoch: u64,
+        attempt_id: &str,
+        expected_item_price_minor: i64,
+        final_total_minor: i64,
+        max_checkout_total_minor: i64,
+    ) -> Result<(), &'static str>;
+
+    /// Records pre-dispatch intent in SQLite BEFORE the final `authorize_dispatch` check.
+    fn record_pay_dispatch_intent(&self, attempt_id: &str) -> Result<(), String>;
+
+    /// Records post-dispatch timestamp after the browser command returns.
+    fn record_pay_dispatched(&self, attempt_id: &str);
 
     /// Requests interactive operator approval via the local Control UI (`PromptedPay` only).
     async fn request_prompted_approval(

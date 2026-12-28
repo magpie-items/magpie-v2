@@ -18,7 +18,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 use url::Url;
 
@@ -134,6 +134,32 @@ impl SseFeedClient {
         shutdown: &mut tokio::sync::watch::Receiver<bool>,
         omit_search_ids: bool,
     ) -> Result<(), FeedError> {
+        let mut owned_ids = search_ids.to_vec();
+        self.stream_once_synced(
+            &mut owned_ids,
+            cursors,
+            last_event_id,
+            tx,
+            shutdown,
+            omit_search_ids,
+            &[],
+        )
+        .await
+    }
+
+    /// Connects to the SSE stream and updates `search_ids` in-place when `event: ready`
+    /// advertises newly created/paused searches so the next reconnect scopes cursors accurately.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_once_synced(
+        &self,
+        search_ids: &mut Vec<u64>,
+        cursors: &mut HashMap<String, String>,
+        last_event_id: &mut Option<String>,
+        tx: &tokio::sync::mpsc::Sender<FeedMessage>,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+        omit_search_ids: bool,
+        search_allowlist: &[String],
+    ) -> Result<(), FeedError> {
         let url = self.build_url_scoped(search_ids, cursors, omit_search_ids)?;
         let mut req = self
             .http
@@ -193,6 +219,7 @@ impl SseFeedClient {
             return Err(FeedError::RateLimited { retry_after_secs });
         }
         if status == StatusCode::GONE {
+            *last_event_id = None;
             let body: Option<Value> =
                 read_bounded_error_json(resp, self.read_timeout, shutdown).await;
             let detail = body
@@ -248,11 +275,92 @@ impl SseFeedClient {
             });
         }
 
+        struct PendingSseMsg {
+            msg: FeedMessage,
+            cursor_update: Option<(String, String)>,
+            event_id_update: Option<Option<String>>,
+        }
+
         let mut byte_stream = resp.bytes_stream();
         let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut parser = SseFrameParser::default();
+        let mut outbound: VecDeque<PendingSseMsg> = VecDeque::new();
+        let mut backpressure_overflow = false;
+        const MAX_SSE_OUTBOUND_QUEUE: usize = 1024;
+
+        let apply_delivery = |cursors: &mut HashMap<String, String>,
+                              last_event_id: &mut Option<String>,
+                              cursor_update: Option<(String, String)>,
+                              event_id_update: Option<Option<String>>| {
+            if let Some((sid, cur)) = cursor_update {
+                cursors.insert(sid, cur);
+            }
+            if let Some(ev_id) = event_id_update {
+                *last_event_id = ev_id;
+            }
+        };
+
+        let push_ordered = |tx: &tokio::sync::mpsc::Sender<FeedMessage>,
+                            outbound: &mut VecDeque<PendingSseMsg>,
+                            cursors: &mut HashMap<String, String>,
+                            last_event_id: &mut Option<String>,
+                            item: PendingSseMsg|
+         -> bool {
+            if outbound.is_empty() {
+                match tx.try_send(item.msg) {
+                    Ok(()) => {
+                        apply_delivery(
+                            cursors,
+                            last_event_id,
+                            item.cursor_update,
+                            item.event_id_update,
+                        );
+                        true
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(m)) => {
+                        outbound.push_back(PendingSseMsg {
+                            msg: m,
+                            cursor_update: item.cursor_update,
+                            event_id_update: item.event_id_update,
+                        });
+                        true
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+                }
+            } else {
+                outbound.push_back(item);
+                true
+            }
+        };
 
         loop {
+            while let Some(front) = outbound.pop_front() {
+                match tx.try_send(front.msg) {
+                    Ok(()) => {
+                        apply_delivery(
+                            cursors,
+                            last_event_id,
+                            front.cursor_update,
+                            front.event_id_update,
+                        );
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(m)) => {
+                        outbound.push_front(PendingSseMsg {
+                            msg: m,
+                            cursor_update: front.cursor_update,
+                            event_id_update: front.event_id_update,
+                        });
+                        break;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                }
+            }
+            // Once all queued pre-overflow events are delivered, reconnect cleanly from the
+            // exact last delivered cursor so deferred overflow events are replayed with zero loss.
+            if backpressure_overflow && outbound.is_empty() {
+                return Ok(());
+            }
+
             let chunk = tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
@@ -260,6 +368,25 @@ impl SseFeedClient {
                     }
                     continue;
                 }
+                permit_res = tx.reserve(), if !outbound.is_empty() => {
+                    match permit_res {
+                        Ok(permit) => {
+                            if let Some(front) = outbound.pop_front() {
+                                permit.send(front.msg);
+                                apply_delivery(
+                                    cursors,
+                                    last_event_id,
+                                    front.cursor_update,
+                                    front.event_id_update,
+                                );
+                            }
+                            continue;
+                        }
+                        Err(_) => return Ok(()),
+                    }
+                }
+                // ALWAYS keep reading incoming SSE frames even when `outbound` is full so
+                // `event: error {"error":"unauthorized"}` disarms immediately with zero queue delay!
                 timed = tokio::time::timeout(
                     self.read_timeout,
                     byte_stream.next()
@@ -274,6 +401,26 @@ impl SseFeedClient {
             };
 
             let Some(chunk_res) = chunk else {
+                while let Some(front) = outbound.pop_front() {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                return Ok(());
+                            }
+                        }
+                        res = tx.send(front.msg) => {
+                            if res.is_err() {
+                                return Ok(());
+                            }
+                            apply_delivery(
+                                cursors,
+                                last_event_id,
+                                front.cursor_update,
+                                front.event_id_update,
+                            );
+                        }
+                    }
+                }
                 return Ok(());
             };
             let bytes = chunk_res.map_err(|e| FeedError::Transport(e.to_string()))?;
@@ -306,26 +453,38 @@ impl SseFeedClient {
                     let received_at = Utc::now();
                     match frame {
                         SseFrame::Comment(_comment) => {
-                            let _ = tx
-                                .send(FeedMessage::Heartbeat {
-                                    transport: FeedTransport::Sse,
-                                    at: received_at,
-                                })
-                                .await;
+                            let _ = tx.try_send(FeedMessage::Heartbeat {
+                                transport: FeedTransport::Sse,
+                                at: received_at,
+                            });
+                        }
+                        SseFrame::IdUpdate(ev_id) => {
+                            // Standalone `id:` block (including empty `id:\n\n` reset per WHATWG spec; R2-P2-08)
+                            if !backpressure_overflow {
+                                let next_id = if ev_id.is_empty() { None } else { Some(ev_id) };
+                                if outbound.is_empty() {
+                                    *last_event_id = next_id;
+                                } else if let Some(last) = outbound.back_mut() {
+                                    last.event_id_update = Some(next_id);
+                                }
+                            }
                         }
                         SseFrame::Event {
                             event_type,
                             data,
                             id,
                         } => {
-                            if let Some(ref ev_id) = id {
-                                if !ev_id.is_empty() {
-                                    *last_event_id = Some(ev_id.clone());
-                                }
-                            }
                             let ev_name = event_type.as_deref().unwrap_or("item");
+                            let frame_id_update = id.as_ref().map(|ev_id| {
+                                if ev_id.is_empty() {
+                                    None
+                                } else {
+                                    Some(ev_id.clone())
+                                }
+                            });
                             match ev_name {
                                 "ready" => {
+                                    let mut ready_emitted_cursor = false;
                                     if let Ok(v) = serde_json::from_str::<Value>(&data) {
                                         if let Some(arr) =
                                             v.get("search_ids").and_then(|s| s.as_array())
@@ -343,25 +502,60 @@ impl SseFeedClient {
                                                 .collect();
                                             synced.sort_unstable();
                                             synced.dedup();
-                                            let _ = tx
-                                                .send(FeedMessage::SearchesSynced {
-                                                    search_ids: synced,
-                                                    at: received_at,
-                                                })
-                                                .await;
+                                            if search_allowlist.is_empty() {
+                                                *search_ids = synced.clone();
+                                                let keep: std::collections::HashSet<String> =
+                                                    search_ids.iter().map(|id| id.to_string()).collect();
+                                                cursors.retain(|k, _| keep.contains(k));
+                                            }
+                                            let _ = tx.try_send(FeedMessage::SearchesSynced {
+                                                search_ids: synced,
+                                                at: received_at,
+                                            });
                                         }
-                                        if let Some(map) =
-                                            v.get("cursors").and_then(|c| c.as_object())
-                                        {
-                                            for (k, val) in map {
-                                                if let Some(cur) = val.as_str() {
-                                                    cursors.insert(k.clone(), cur.to_string());
-                                                    let _ = tx
-                                                        .send(FeedMessage::CursorAdvance {
-                                                            search_id: k.clone(),
-                                                            cursor: cur.to_string(),
+                                        let has_expired = v
+                                            .get("cursor_expired")
+                                            .and_then(|c| c.as_object())
+                                            .is_some_and(|m| !m.is_empty());
+                                        if !backpressure_overflow {
+                                            if let Some(map) =
+                                                v.get("cursors").and_then(|c| c.as_object())
+                                            {
+                                                let pairs: Vec<(String, String)> = map
+                                                    .iter()
+                                                    .filter_map(|(k, val)| {
+                                                        val.as_str().map(|cur| {
+                                                            (k.clone(), cur.to_string())
                                                         })
-                                                        .await;
+                                                    })
+                                                    .collect();
+                                                let last_idx = pairs.len().saturating_sub(1);
+                                                for (idx, (k, cur)) in pairs.into_iter().enumerate() {
+                                                    ready_emitted_cursor = true;
+                                                    // If `cursor_expired` is also present in this `ready` frame,
+                                                    // defer ID update until the final expired reset is delivered!
+                                                    let ev_id_on_last =
+                                                        if !has_expired && idx == last_idx {
+                                                            frame_id_update.clone()
+                                                        } else {
+                                                            None
+                                                        };
+                                                    if !push_ordered(
+                                                        tx,
+                                                        &mut outbound,
+                                                        cursors,
+                                                        last_event_id,
+                                                        PendingSseMsg {
+                                                            msg: FeedMessage::CursorAdvance {
+                                                                search_id: k.clone(),
+                                                                cursor: cur.clone(),
+                                                            },
+                                                            cursor_update: Some((k, cur)),
+                                                            event_id_update: ev_id_on_last,
+                                                        },
+                                                    ) {
+                                                        return Ok(());
+                                                    }
                                                 }
                                             }
                                         }
@@ -370,57 +564,143 @@ impl SseFeedClient {
                                             .and_then(|c| c.as_object())
                                             .filter(|m| !m.is_empty())
                                         {
+                                            let exp_pairs: Vec<(String, String)> = expired_map
+                                                .iter()
+                                                .map(|(sid, info)| {
+                                                    (sid.clone(), resolve_expired_reset_cursor(info))
+                                                })
+                                                .collect();
+                                            let last_exp_idx = exp_pairs.len().saturating_sub(1);
                                             let mut expired_ids =
-                                                Vec::with_capacity(expired_map.len());
-                                            for (sid, info) in expired_map {
-                                                let reset_cursor =
-                                                    resolve_expired_reset_cursor(info);
-                                                cursors.insert(sid.clone(), reset_cursor.clone());
-                                                let _ = tx
-                                                    .send(FeedMessage::CursorAdvance {
-                                                        search_id: sid.clone(),
-                                                        cursor: reset_cursor,
-                                                    })
-                                                    .await;
-                                                expired_ids.push(sid.clone());
+                                                Vec::with_capacity(exp_pairs.len());
+                                            for (idx, (sid, reset_cursor)) in
+                                                exp_pairs.into_iter().enumerate()
+                                            {
+                                                if !push_ordered(
+                                                    tx,
+                                                    &mut outbound,
+                                                    cursors,
+                                                    last_event_id,
+                                                    PendingSseMsg {
+                                                        msg: FeedMessage::CursorAdvance {
+                                                            search_id: sid.clone(),
+                                                            cursor: reset_cursor.clone(),
+                                                        },
+                                                        cursor_update: Some((
+                                                            sid.clone(),
+                                                            reset_cursor,
+                                                        )),
+                                                        event_id_update: (idx == last_exp_idx)
+                                                            .then_some(None),
+                                                    },
+                                                ) {
+                                                    return Ok(());
+                                                }
+                                                expired_ids.push(sid);
                                             }
                                             expired_ids.sort();
                                             tracing::warn!(
                                                 expired_search_ids = ?expired_ids,
                                                 "SSE ready reported expired cursors; resetting and reconnecting"
                                             );
+                                            while let Some(front) = outbound.pop_front() {
+                                                tokio::select! {
+                                                    _ = shutdown.changed() => {
+                                                        if *shutdown.borrow() {
+                                                            return Ok(());
+                                                        }
+                                                    }
+                                                    res = tx.send(front.msg) => {
+                                                        if res.is_err() {
+                                                            return Ok(());
+                                                        }
+                                                        apply_delivery(
+                                                            cursors,
+                                                            last_event_id,
+                                                            front.cursor_update,
+                                                            front.event_id_update,
+                                                        );
+                                                    }
+                                                }
+                                            }
                                             return Ok(());
                                         }
                                     }
-                                    let _ = tx
-                                        .send(FeedMessage::Heartbeat {
-                                            transport: FeedTransport::Sse,
-                                            at: received_at,
-                                        })
-                                        .await;
+                                    // If `ready` had no cursor updates, apply its `id:` only in delivery order
+                                    if !ready_emitted_cursor && !backpressure_overflow {
+                                        if let Some(next_id) = frame_id_update {
+                                            if outbound.is_empty() {
+                                                *last_event_id = next_id;
+                                            } else if let Some(last) = outbound.back_mut() {
+                                                last.event_id_update = Some(next_id);
+                                            }
+                                        }
+                                    }
+                                    let _ = tx.try_send(FeedMessage::Heartbeat {
+                                        transport: FeedTransport::Sse,
+                                        at: received_at,
+                                    });
                                 }
                                 "reconnect" => {
-                                    if let Ok(v) = serde_json::from_str::<Value>(&data) {
-                                        if let Some(map) =
-                                            v.get("cursors").and_then(|c| c.as_object())
-                                        {
-                                            for (k, val) in map {
-                                                if let Some(cur) = val.as_str() {
-                                                    cursors.insert(k.clone(), cur.to_string());
-                                                    let _ = tx
-                                                        .send(FeedMessage::CursorAdvance {
-                                                            search_id: k.clone(),
-                                                            cursor: cur.to_string(),
-                                                        })
-                                                        .await;
+                                    // Flush all queued events BEFORE applying reconnect cursors and ID so
+                                    // undelivered events are never dropped while advancing resume state!
+                                    while let Some(front) = outbound.pop_front() {
+                                        tokio::select! {
+                                            _ = shutdown.changed() => {
+                                                if *shutdown.borrow() {
+                                                    return Ok(());
                                                 }
                                             }
+                                            res = tx.send(front.msg) => {
+                                                if res.is_err() {
+                                                    return Ok(());
+                                                }
+                                                apply_delivery(
+                                                    cursors,
+                                                    last_event_id,
+                                                    front.cursor_update,
+                                                    front.event_id_update,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if !backpressure_overflow {
+                                        if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                                            if let Some(map) =
+                                                v.get("cursors").and_then(|c| c.as_object())
+                                            {
+                                                for (k, val) in map {
+                                                    if let Some(cur) = val.as_str() {
+                                                        let msg = FeedMessage::CursorAdvance {
+                                                            search_id: k.clone(),
+                                                            cursor: cur.to_string(),
+                                                        };
+                                                        tokio::select! {
+                                                            _ = shutdown.changed() => {
+                                                                if *shutdown.borrow() {
+                                                                    return Ok(());
+                                                                }
+                                                            }
+                                                            res = tx.send(msg) => {
+                                                                if res.is_err() {
+                                                                    return Ok(());
+                                                                }
+                                                                cursors.insert(k.clone(), cur.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(next_id) = frame_id_update {
+                                            *last_event_id = next_id;
                                         }
                                     }
                                     tracing::info!("SSE server requested graceful reconnect");
                                     return Ok(());
                                 }
                                 "cursor_expired" => {
+                                    *last_event_id = None;
                                     let parsed = serde_json::from_str::<Value>(&data).ok();
                                     let search_id = parsed.as_ref().and_then(|v| {
                                         v.get("search_id")
@@ -482,22 +762,57 @@ impl SseFeedClient {
                                                     }
                                                     let next_cursor = ev.cursor.clone();
                                                     let ev_search_id = ev.search_id.clone();
-                                                    // CRITICAL: Send Event BEFORE CursorAdvance!
-                                                    if tx.send(FeedMessage::Event(ev)).await.is_err()
+                                                    // If consumer is heavily backed up, stop buffering new items without
+                                                    // advancing cursors/last_event_id, while continuing to read stream
+                                                    // control/unauthorized frames immediately (R2-P1-02).
+                                                    if backpressure_overflow
+                                                        || outbound.len().saturating_add(2)
+                                                            > MAX_SSE_OUTBOUND_QUEUE
                                                     {
+                                                        backpressure_overflow = true;
+                                                        continue;
+                                                    }
+                                                    // CRITICAL: Enqueue Event BEFORE CursorAdvance; only mutate
+                                                    // `cursors` and `last_event_id` when delivered to `tx`!
+                                                    let ev_id_for_event = if next_cursor.is_none() {
+                                                        frame_id_update.clone()
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if !push_ordered(
+                                                        tx,
+                                                        &mut outbound,
+                                                        cursors,
+                                                        last_event_id,
+                                                        PendingSseMsg {
+                                                            msg: FeedMessage::Event(ev),
+                                                            cursor_update: None,
+                                                            event_id_update: ev_id_for_event,
+                                                        },
+                                                    ) {
                                                         return Ok(());
                                                     }
                                                     if let Some(cur) = next_cursor {
-                                                        cursors.insert(
-                                                            ev_search_id.clone(),
-                                                            cur.clone(),
-                                                        );
-                                                        let _ = tx
-                                                            .send(FeedMessage::CursorAdvance {
-                                                                search_id: ev_search_id,
-                                                                cursor: cur,
-                                                            })
-                                                            .await;
+                                                        if !push_ordered(
+                                                            tx,
+                                                            &mut outbound,
+                                                            cursors,
+                                                            last_event_id,
+                                                            PendingSseMsg {
+                                                                msg: FeedMessage::CursorAdvance {
+                                                                    search_id: ev_search_id.clone(),
+                                                                    cursor: cur.clone(),
+                                                                },
+                                                                cursor_update: Some((
+                                                                    ev_search_id,
+                                                                    cur,
+                                                                )),
+                                                                event_id_update: frame_id_update
+                                                                    .clone(),
+                                                            },
+                                                        ) {
+                                                            return Ok(());
+                                                        }
                                                     }
                                                 }
                                                 Err(e) => {
@@ -592,6 +907,8 @@ async fn read_bounded_error_json(
 #[derive(Debug, PartialEq, Eq)]
 pub enum SseFrame {
     Comment(String),
+    /// Standalone `id:` block with no event/data lines (including empty `id:\n\n` Last-Event-ID reset).
+    IdUpdate(String),
     Event {
         event_type: Option<String>,
         data: String,
@@ -613,7 +930,7 @@ impl SseFrameParser {
             let ev_type = self.event_type.take();
             let id = self.id.take();
             if self.data_lines.is_empty() && ev_type.is_none() {
-                return None;
+                return id.map(SseFrame::IdUpdate);
             }
             let data = self.data_lines.join("\n");
             self.data_lines.clear();
@@ -633,7 +950,7 @@ impl SseFrameParser {
         match field {
             "event" => self.event_type = Some(raw_value.to_string()),
             "data" => self.data_lines.push(raw_value.to_string()),
-            "id" => self.id = Some(raw_value.to_string()),
+            "id" if !raw_value.contains('\0') => self.id = Some(raw_value.to_string()),
             _ => {}
         }
         None
@@ -651,9 +968,15 @@ mod tests {
             p.feed_line(": keepalive"),
             Some(SseFrame::Comment("keepalive".to_string()))
         );
-        // Orphan id followed by blank line must be cleared, not leaked to next frame
+        // Standalone `id:` emits IdUpdate and is cleared so it never leaks to the next event frame
         assert_eq!(p.feed_line("id: stale-999"), None);
-        assert_eq!(p.feed_line(""), None);
+        assert_eq!(
+            p.feed_line(""),
+            Some(SseFrame::IdUpdate("stale-999".to_string()))
+        );
+        // Standalone empty `id:` emits IdUpdate("") to reset Last-Event-ID per WHATWG spec (R2-P2-08)
+        assert_eq!(p.feed_line("id:"), None);
+        assert_eq!(p.feed_line(""), Some(SseFrame::IdUpdate(String::new())));
 
         assert_eq!(p.feed_line("event: ready"), None);
         assert_eq!(p.feed_line("data: {\"cursors\":{\"1\":\"10-0\"}}"), None);

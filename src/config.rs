@@ -4,6 +4,7 @@
 use crate::markets::{MarketError, MarketLabelOverride, MarketRegistry};
 use crate::rules::RulesConfig;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
@@ -21,12 +22,189 @@ pub const CAP_MAX_HOURLY_CHECKOUTS: u32 = 60;
 pub const CAP_MIN_SECONDS_BETWEEN_ATTEMPTS: u32 = 600;
 pub const CAP_MAX_CONSECUTIVE_FAILURES: u32 = 50;
 pub const CAP_MAX_EVENT_AGE_MS: i64 = 300_000;
+pub const MIN_ARM_DURATION_SECONDS: u32 = 10;
 pub const CAP_ARM_DURATION_SECONDS: u32 = 3_600;
 pub const CAP_WARM_TAB_POOL_SIZE: usize = 6;
 pub const CAP_MAX_ACTIVE_HOLDS: usize = 20;
 pub const CAP_HOLD_TTL_SECONDS: u64 = 1_800;
 pub const CAP_HIDE_REPOSTS_WINDOW_SECONDS: u64 = 86_400;
 pub const CAP_DISCOVERY_REFRESH_SECONDS: u64 = 600;
+pub const MIN_UI_TOKEN_LEN: usize = 32;
+
+/// Mutable runtime spend, pacing, and auto-reserve limits (always bounded by hard code ceilings).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeLimits {
+    pub max_item_price_minor: i64,
+    pub max_checkout_total_minor: i64,
+    pub max_daily_spend_minor: i64,
+    pub max_daily_count: u32,
+    pub max_hourly_checkouts: u32,
+    pub min_seconds_between_attempts: u32,
+    pub max_consecutive_failures: u32,
+    pub max_active_holds: usize,
+    pub hold_ttl_seconds: u64,
+}
+
+/// Partial patch for `POST /api/limits` and MCP `magpie_update_limits`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeLimitsPatch {
+    pub max_item_price_minor: Option<i64>,
+    pub max_checkout_total_minor: Option<i64>,
+    pub max_daily_spend_minor: Option<i64>,
+    pub max_daily_count: Option<u32>,
+    pub max_hourly_checkouts: Option<u32>,
+    pub min_seconds_between_attempts: Option<u32>,
+    pub max_consecutive_failures: Option<u32>,
+    pub max_active_holds: Option<usize>,
+    pub hold_ttl_seconds: Option<u64>,
+}
+
+impl RuntimeLimits {
+    pub fn from_purchase(p: &PurchaseConfig) -> Self {
+        Self {
+            max_item_price_minor: p.max_item_price_minor,
+            max_checkout_total_minor: p.max_checkout_total_minor,
+            max_daily_spend_minor: p.max_daily_spend_minor,
+            max_daily_count: p.max_daily_count,
+            max_hourly_checkouts: p.max_hourly_checkouts,
+            min_seconds_between_attempts: p.min_seconds_between_attempts,
+            max_consecutive_failures: p.max_consecutive_failures,
+            max_active_holds: p.max_active_holds,
+            hold_ttl_seconds: p.hold_ttl_seconds,
+        }
+    }
+
+    pub fn apply_patch(&self, patch: &RuntimeLimitsPatch) -> Result<Self, String> {
+        let next = Self {
+            max_item_price_minor: patch
+                .max_item_price_minor
+                .unwrap_or(self.max_item_price_minor),
+            max_checkout_total_minor: patch
+                .max_checkout_total_minor
+                .unwrap_or(self.max_checkout_total_minor),
+            max_daily_spend_minor: patch
+                .max_daily_spend_minor
+                .unwrap_or(self.max_daily_spend_minor),
+            max_daily_count: patch.max_daily_count.unwrap_or(self.max_daily_count),
+            max_hourly_checkouts: patch
+                .max_hourly_checkouts
+                .unwrap_or(self.max_hourly_checkouts),
+            min_seconds_between_attempts: patch
+                .min_seconds_between_attempts
+                .unwrap_or(self.min_seconds_between_attempts),
+            max_consecutive_failures: patch
+                .max_consecutive_failures
+                .unwrap_or(self.max_consecutive_failures),
+            max_active_holds: patch.max_active_holds.unwrap_or(self.max_active_holds),
+            hold_ttl_seconds: patch.hold_ttl_seconds.unwrap_or(self.hold_ttl_seconds),
+        };
+        next.validate()?;
+        Ok(next)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_item_price_minor <= 0 || self.max_item_price_minor > CAP_MAX_ITEM_PRICE_MINOR {
+            return Err(format!(
+                "max_item_price_minor must be in 1..={CAP_MAX_ITEM_PRICE_MINOR}"
+            ));
+        }
+        if self.max_checkout_total_minor <= 0
+            || self.max_checkout_total_minor > CAP_MAX_CHECKOUT_TOTAL_MINOR
+        {
+            return Err(format!(
+                "max_checkout_total_minor must be in 1..={CAP_MAX_CHECKOUT_TOTAL_MINOR}"
+            ));
+        }
+        if self.max_daily_spend_minor <= 0
+            || self.max_daily_spend_minor > CAP_MAX_DAILY_SPEND_MINOR
+        {
+            return Err(format!(
+                "max_daily_spend_minor must be in 1..={CAP_MAX_DAILY_SPEND_MINOR}"
+            ));
+        }
+        if self.max_daily_count == 0 || self.max_daily_count > CAP_MAX_DAILY_COUNT {
+            return Err(format!(
+                "max_daily_count must be in 1..={CAP_MAX_DAILY_COUNT}"
+            ));
+        }
+        if self.max_hourly_checkouts == 0 || self.max_hourly_checkouts > CAP_MAX_HOURLY_CHECKOUTS {
+            return Err(format!(
+                "max_hourly_checkouts must be in 1..={CAP_MAX_HOURLY_CHECKOUTS}"
+            ));
+        }
+        if self.min_seconds_between_attempts > CAP_MIN_SECONDS_BETWEEN_ATTEMPTS {
+            return Err(format!(
+                "min_seconds_between_attempts must be <= {CAP_MIN_SECONDS_BETWEEN_ATTEMPTS}"
+            ));
+        }
+        if self.max_consecutive_failures > CAP_MAX_CONSECUTIVE_FAILURES {
+            return Err(format!(
+                "max_consecutive_failures must be <= {CAP_MAX_CONSECUTIVE_FAILURES}"
+            ));
+        }
+        if self.max_active_holds == 0 || self.max_active_holds > CAP_MAX_ACTIVE_HOLDS {
+            return Err(format!(
+                "max_active_holds must be in 1..={CAP_MAX_ACTIVE_HOLDS}"
+            ));
+        }
+        if self.hold_ttl_seconds > CAP_HOLD_TTL_SECONDS {
+            return Err(format!(
+                "hold_ttl_seconds must be <= {CAP_HOLD_TTL_SECONDS}"
+            ));
+        }
+        if self.max_checkout_total_minor < self.max_item_price_minor {
+            return Err(
+                "max_checkout_total_minor cannot be lower than max_item_price_minor".to_string(),
+            );
+        }
+        if self.max_daily_spend_minor < self.max_checkout_total_minor {
+            return Err(
+                "max_daily_spend_minor cannot be lower than max_checkout_total_minor".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// True when any spend, count, checkout-rate, hold, TTL, or failure-breaker limit loosened.
+    pub fn relaxes_safety_vs(&self, prev: &Self) -> bool {
+        let failures_relaxed = match (prev.max_consecutive_failures, self.max_consecutive_failures)
+        {
+            (0, _) => false,
+            (_, 0) => true,
+            (p, n) => n > p,
+        };
+        let hold_ttl_relaxed = match (prev.hold_ttl_seconds, self.hold_ttl_seconds) {
+            (0, _) => false,
+            (_, 0) => true,
+            (p, n) => n > p,
+        };
+        self.max_item_price_minor > prev.max_item_price_minor
+            || self.max_checkout_total_minor > prev.max_checkout_total_minor
+            || self.max_daily_spend_minor > prev.max_daily_spend_minor
+            || self.max_daily_count > prev.max_daily_count
+            || self.max_hourly_checkouts > prev.max_hourly_checkouts
+            || self.min_seconds_between_attempts < prev.min_seconds_between_attempts
+            || failures_relaxed
+            || self.max_active_holds > prev.max_active_holds
+            || hold_ttl_relaxed
+    }
+
+    pub fn hard_ceilings_json() -> serde_json::Value {
+        serde_json::json!({
+            "max_item_price_minor": CAP_MAX_ITEM_PRICE_MINOR,
+            "max_checkout_total_minor": CAP_MAX_CHECKOUT_TOTAL_MINOR,
+            "max_daily_spend_minor": CAP_MAX_DAILY_SPEND_MINOR,
+            "max_daily_count": CAP_MAX_DAILY_COUNT,
+            "max_hourly_checkouts": CAP_MAX_HOURLY_CHECKOUTS,
+            "min_seconds_between_attempts": CAP_MIN_SECONDS_BETWEEN_ATTEMPTS,
+            "max_consecutive_failures": CAP_MAX_CONSECUTIVE_FAILURES,
+            "max_active_holds": CAP_MAX_ACTIVE_HOLDS,
+            "hold_ttl_seconds": CAP_HOLD_TTL_SECONDS,
+        })
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -328,12 +506,27 @@ pub struct UiConfig {
     pub port: u16,
     #[serde(default = "default_three_ds_chime")]
     pub three_ds_audio_chime: bool,
+    /// Optional owner-only (`0600`) file where the active human Control UI / HTTP API token is written at runtime.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Optional owner-only (`0600`) file where the separate scoped MCP-only token is written at runtime.
+    #[serde(default)]
+    pub mcp_token_file: Option<PathBuf>,
+    /// Enable the loopback-only MCP Streamable HTTP endpoint at `POST /mcp` (default true).
+    #[serde(default = "default_true_flag")]
+    pub mcp_enabled: bool,
+    /// Fail-closed gate: MCP tools CANNOT arm `turbo_auto_pay` unless explicitly true AND `purchase.enable_auto_submit == true`.
+    #[serde(default)]
+    pub mcp_allow_turbo_arm: bool,
 }
 
 fn default_ui_port() -> u16 {
     43121
 }
 fn default_three_ds_chime() -> bool {
+    true
+}
+fn default_true_flag() -> bool {
     true
 }
 
@@ -343,6 +536,10 @@ impl Default for UiConfig {
             bind_host: default_loopback_host(),
             port: default_ui_port(),
             three_ds_audio_chime: default_three_ds_chime(),
+            token_file: None,
+            mcp_token_file: None,
+            mcp_enabled: true,
+            mcp_allow_turbo_arm: false,
         }
     }
 }
@@ -398,6 +595,280 @@ pub fn enforce_owner_only_permissions(path: &Path) -> Result<(), ConfigError> {
         let _ = path;
     }
     Ok(())
+}
+
+/// Validates arm window duration consistently across config, HTTP API, MCP, and orchestrator.
+pub fn validate_arm_duration_seconds(secs: u32) -> Result<u32, String> {
+    if !(MIN_ARM_DURATION_SECONDS..=CAP_ARM_DURATION_SECONDS).contains(&secs) {
+        return Err(format!(
+            "arm_duration_seconds must be in {MIN_ARM_DURATION_SECONDS}..={CAP_ARM_DURATION_SECONDS}"
+        ));
+    }
+    Ok(secs)
+}
+
+/// Validates an operator-supplied or file-loaded loopback API/MCP token fail-closed.
+pub fn validate_ui_token(raw: &str) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < MIN_UI_TOKEN_LEN || trimmed.len() > 256 {
+        return Err(ConfigError::Validation(format!(
+            "API/MCP token must be {MIN_UI_TOKEN_LEN}..=256 printable ASCII characters"
+        )));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ConfigError::Validation(
+            "API/MCP token must contain printable non-whitespace ASCII characters only".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Reads optional `MAGPIE_UI_TOKEN` from environment, failing closed if present and weak.
+pub fn resolve_env_ui_token() -> Result<Option<String>, ConfigError> {
+    match std::env::var("MAGPIE_UI_TOKEN") {
+        Ok(raw) if !raw.trim().is_empty() => Ok(Some(validate_ui_token(&raw)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Reads optional `MAGPIE_MCP_TOKEN` from environment (separate scoped MCP credential), failing closed if weak.
+pub fn resolve_env_mcp_token() -> Result<Option<String>, ConfigError> {
+    match std::env::var("MAGPIE_MCP_TOKEN") {
+        Ok(raw) if !raw.trim().is_empty() => Ok(Some(validate_ui_token(&raw)?)),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn canonicalize_path_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return normalized;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return normalized;
+        };
+        cur = parent;
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+/// Rejects token file paths that would overwrite a database, sidecar, lock, config, or source file (R2-P2-10).
+pub fn validate_token_file_path(path: &Path, db_path: &Path) -> Result<(), ConfigError> {
+    if path.as_os_str().is_empty() {
+        return Err(ConfigError::Validation(
+            "token file path cannot be empty".to_string(),
+        ));
+    }
+    let canon_tok = canonicalize_path_best_effort(path);
+    let canon_db = canonicalize_path_best_effort(db_path);
+    if path == db_path || canon_tok == canon_db {
+        return Err(ConfigError::Validation(
+            "token file path cannot equal storage.db_path".to_string(),
+        ));
+    }
+    for suffix in [".lock", "-wal", "-shm", "-journal"] {
+        let mut companion = canon_db.as_os_str().to_os_string();
+        companion.push(suffix);
+        if canon_tok.as_os_str() == companion {
+            return Err(ConfigError::Validation(format!(
+                "token file path {} cannot target database sidecar/lock file",
+                path.display()
+            )));
+        }
+    }
+    if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+        let lower_name = fname.to_ascii_lowercase();
+        if lower_name.ends_with("-wal")
+            || lower_name.ends_with("-shm")
+            || lower_name.ends_with("-journal")
+            || lower_name.ends_with(".lock")
+        {
+            return Err(ConfigError::Validation(format!(
+                "refusing token file path {} targeting database sidecar or lock file",
+                path.display()
+            )));
+        }
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "json"
+                | "sqlite"
+                | "sqlite3"
+                | "db"
+                | "wal"
+                | "shm"
+                | "journal"
+                | "lock"
+                | "toml"
+                | "rs"
+                | "yml"
+                | "yaml"
+        ) {
+            return Err(ConfigError::Validation(format!(
+                "refusing token file path {} with sensitive extension .{lower}",
+                path.display()
+            )));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+            return Err(ConfigError::Validation(format!(
+                "token file path {} must not be a symlink or directory",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write a secret token file with owner-only `0600` permissions on Unix.
+pub fn write_secure_token_file(path: &Path, token: &str) -> Result<(), ConfigError> {
+    let valid = validate_ui_token(token)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::Validation(format!(
+                "refusing to write API/MCP token through symlink {}",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(ConfigError::Validation(format!(
+                "API/MCP token path {} is not a regular file",
+                path.display()
+            )));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _ = fs::create_dir_all(parent);
+    let tmp_path = parent.join(format!(".magpie-token-{}.tmp", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|source| ConfigError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            })?;
+        if let Err(source) = f.write_all(valid.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|source| ConfigError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            })?;
+        if let Err(source) = f.write_all(valid.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            });
+        }
+    }
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Reads a loopback API/MCP token from an owner-only (`0600`) regular token file fail-closed.
+pub fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| ConfigError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ConfigError::Validation(format!(
+            "API/MCP token file {} must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    enforce_owner_only_permissions(path)?;
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    validate_ui_token(&raw)
+}
+
+/// Resolves the default owner-only human Control UI/API token file path.
+pub fn resolve_ui_token_path(cfg: &AppConfig) -> PathBuf {
+    if let Some(p) = &cfg.ui.token_file {
+        return p.clone();
+    }
+    let dir = cfg
+        .storage
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join(".magpie-v2-api.token")
+}
+
+/// Resolves the default owner-only scoped MCP token file path (distinct from human Control UI token).
+pub fn resolve_mcp_token_path(cfg: &AppConfig) -> PathBuf {
+    if let Some(p) = &cfg.ui.mcp_token_file {
+        return p.clone();
+    }
+    let dir = cfg
+        .storage
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join(".magpie-v2-mcp.token")
 }
 
 /// Atomically write a config JSON file with `0600` permissions on Unix.
@@ -565,6 +1036,16 @@ impl AppConfig {
             .to_string()
     }
 
+    /// Stable doctor-proof namespace bound to BOTH the active profile name AND the canonical
+    /// Chrome `user_data_dir` so changing `--user-data-dir` invalidates prior proofs (R2-P1-07).
+    pub fn doctor_profile_key(&self) -> String {
+        let canon = canonicalize_path_best_effort(&self.browser.user_data_dir);
+        let mut hasher = Sha256::new();
+        hasher.update(canon.to_string_lossy().as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        format!("{}@{}", self.active_profile_name(), &digest[..16])
+    }
+
     /// Validates all fail-closed invariants and hard code ceilings.
     pub fn validate(&self) -> Result<(), ConfigError> {
         // 1. Feed URL & token
@@ -647,10 +1128,8 @@ impl AppConfig {
                 "max_event_age_ms must be in 0..={CAP_MAX_EVENT_AGE_MS}"
             )));
         }
-        if p.arm_duration_seconds == 0 || p.arm_duration_seconds > CAP_ARM_DURATION_SECONDS {
-            return Err(ConfigError::Validation(format!(
-                "arm_duration_seconds must be in 1..={CAP_ARM_DURATION_SECONDS}"
-            )));
+        if let Err(msg) = validate_arm_duration_seconds(p.arm_duration_seconds) {
+            return Err(ConfigError::Validation(msg));
         }
         if p.max_active_holds == 0 || p.max_active_holds > CAP_MAX_ACTIVE_HOLDS {
             return Err(ConfigError::Validation(format!(
@@ -688,10 +1167,19 @@ impl AppConfig {
             .validate()
             .map_err(|e| ConfigError::Validation(format!("rules invalid: {e}")))?;
 
-        // 4. Loopback-only UI & webhook receiver
+        // 4. Loopback-only UI & webhook receiver + safe distinct token file paths
         if !is_loopback_host(&self.ui.bind_host) {
             return Err(ConfigError::Validation(
                 "ui.bind_host must be loopback (127.0.0.1 or ::1)".to_string(),
+            ));
+        }
+        let ui_tok_path = resolve_ui_token_path(self);
+        let mcp_tok_path = resolve_mcp_token_path(self);
+        validate_token_file_path(&ui_tok_path, &self.storage.db_path)?;
+        validate_token_file_path(&mcp_tok_path, &self.storage.db_path)?;
+        if ui_tok_path == mcp_tok_path {
+            return Err(ConfigError::Validation(
+                "ui.token_file and ui.mcp_token_file must be distinct files".to_string(),
             ));
         }
         if self.feed.webhook_rx.enabled {
@@ -735,6 +1223,15 @@ impl AppConfig {
             if prof.debug_port < 1024 {
                 return Err(ConfigError::Validation(format!(
                     "browser.profiles.{name}.debug_port must be >= 1024"
+                )));
+            }
+            if prof.debug_port == self.browser.debug_port
+                && canonicalize_path_best_effort(&prof.user_data_dir)
+                    != canonicalize_path_best_effort(&self.browser.user_data_dir)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "browser.profiles.{name}.debug_port {} conflicts with browser.debug_port using a different user_data_dir",
+                    prof.debug_port
                 )));
             }
             if !seen_ports.insert(prof.debug_port) {

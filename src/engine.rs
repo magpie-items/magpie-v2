@@ -5,25 +5,28 @@
 use crate::cdp::probes::probe_fingerprint;
 use crate::cdp::{
     ExecutionEngine, ExecutionGuard, ExecutionOutcome, ExecutionReport, ExecutionRequest,
-    PendingApproval, PromptedCheckoutSummary,
+    PayDispatchGuard, PendingApproval, PromptedCheckoutSummary,
 };
-use crate::config::{AppConfig, ExecutionMode, ThreeDsAction, CAP_ARM_DURATION_SECONDS};
+use crate::config::{
+    validate_arm_duration_seconds, AppConfig, ExecutionMode, RuntimeLimits, RuntimeLimitsPatch,
+    ThreeDsAction,
+};
 use crate::feed::{now_us, FeedEvent, FeedItem, FeedMessage, FeedTransport};
 use crate::markets::{
     doctor_pass_is_current, is_allowed_listing_url, DoctorScope, MarketRegistry, TOOL_VERSION,
 };
 use crate::rules::{fold_text, CompiledEngine, ItemPriority, MatchInput, MatchScratch};
 use crate::store::{
-    utc_day_key, AdmitOutcome, AttemptState, CooldownState, DailyUsage, LatencyTrace,
-    PayClaimToken, SevenDaySummary, Store, StoreError,
+    utc_day_key, AdmitOutcome, AttemptRecord, AttemptState, CooldownState, DailyUsage,
+    FinalBudgetAction, LatencyTrace, PayClaimToken, SevenDaySummary, Store, StoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
@@ -67,6 +70,7 @@ pub struct RuntimeSnapshot {
     pub last_discovery_at: Option<DateTime<Utc>>,
     pub warm_tab_count: usize,
     pub active_holds: Vec<HeldCheckoutTab>,
+    pub closing_holds: Vec<HeldCheckoutTab>,
     pub max_active_holds: usize,
     pub hold_ttl_seconds: u64,
     pub hide_reposts_window_seconds: u64,
@@ -77,6 +81,8 @@ pub struct RuntimeSnapshot {
     pub three_ds_action: ThreeDsAction,
     pub three_ds_audio_chime: bool,
     pub unsettled_payments: u32,
+    pub unsettled_attempts: Vec<AttemptRecord>,
+    pub in_flight_pay_dispatches: usize,
     pub doctor_status: Vec<MarketDoctorStatus>,
     pub seven_day: SevenDaySummary,
     pub daily_usage: DailyUsage,
@@ -92,6 +98,9 @@ pub struct RuntimeSnapshot {
     pub auth_error: Option<String>,
     pub auto_submit_configured: bool,
     pub reselling_export_enabled: bool,
+    pub mcp_enabled: bool,
+    pub mcp_allow_turbo_arm: bool,
+    pub limits: RuntimeLimits,
     pub tool_version: String,
     pub probe_fingerprint: String,
 }
@@ -113,13 +122,61 @@ struct LiveControl {
     synced_search_count: usize,
     last_discovery_at: Option<DateTime<Utc>>,
     auth_error: Option<String>,
+    cooldown_until: Option<DateTime<Utc>>,
     pay_phrase_confirmed: bool,
 }
 
 #[derive(Default)]
 struct HoldTracker {
     tabs: HashMap<String, HeldCheckoutTab>,
+    /// Tabs currently being closed (`(tab, tab_closed_in_browser)`), still consuming hold capacity
+    /// until both browser close AND SQLite persistence succeed.
+    closing: HashMap<String, (HeldCheckoutTab, bool)>,
     in_flight: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePayClaim {
+    day_key: String,
+    currency: String,
+    limits_rev_at_claim: u64,
+    post_claim_daily_spend_minor: i64,
+    post_claim_daily_count: u32,
+}
+
+struct ActiveAttemptGuard {
+    attempt_id: String,
+    active_attempts: Arc<Mutex<HashSet<String>>>,
+}
+
+impl ActiveAttemptGuard {
+    fn acquire(attempt_id: String, active_attempts: Arc<Mutex<HashSet<String>>>) -> Self {
+        if let Ok(mut set) = active_attempts.lock() {
+            set.insert(attempt_id.clone());
+        }
+        Self {
+            attempt_id,
+            active_attempts,
+        }
+    }
+}
+
+impl Drop for ActiveAttemptGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.active_attempts.lock() {
+            set.remove(&self.attempt_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SearchCursorQueue {
+    next_seq: u64,
+    in_flight: VecDeque<(u64, bool)>,
+    pending_cursors: VecDeque<(u64, String)>,
+    /// Earliest sequence number where durable feed-item persistence failed; cursors at or past
+    /// this barrier are never persisted so failed events are not skipped on restart (P2-06 / R2-P2-04).
+    blocked_from_seq: Option<u64>,
 }
 
 struct HoldSlotGuard {
@@ -128,12 +185,29 @@ struct HoldSlotGuard {
 }
 
 impl HoldSlotGuard {
-    fn commit(mut self, attempt_id: String, tab: HeldCheckoutTab) {
+    fn commit(
+        mut self,
+        attempt_id: String,
+        mut tab: HeldCheckoutTab,
+        limits: &RwLock<RuntimeLimits>,
+    ) -> HeldCheckoutTab {
+        // Hold `limits` read lock ACROSS `held_tabs` lock (same lock order as update_limits_bounded;
+        // eliminates P2-04 insert/tighten window completely!).
+        let limits_guard = limits.read().unwrap_or_else(|e| e.into_inner());
+        let hold_ttl = limits_guard.hold_ttl_seconds;
+        tab.expires_at = if hold_ttl > 0 {
+            Some(tab.held_at + ChronoDuration::seconds(hold_ttl as i64))
+        } else {
+            None
+        };
+        let committed = tab.clone();
         if let Ok(mut guard) = self.tracker.lock() {
             guard.in_flight = guard.in_flight.saturating_sub(1);
             guard.tabs.insert(attempt_id, tab);
         }
+        drop(limits_guard);
         self.released = true;
+        committed
     }
 }
 
@@ -156,9 +230,17 @@ pub struct Orchestrator {
     panic_stop: Arc<AtomicBool>,
     keep_chrome_open: Mutex<Option<Arc<AtomicBool>>>,
     arm_epoch: AtomicU64,
+    control_rev: AtomicU64,
+    limits_rev: AtomicU64,
+    in_flight_pay_dispatches: Arc<AtomicUsize>,
+    active_pay_claims: Arc<Mutex<HashMap<String, ActivePayClaim>>>,
+    active_attempts: Arc<Mutex<HashSet<String>>>,
     control: Mutex<LiveControl>,
+    initial_limits: RuntimeLimits,
+    limits: RwLock<RuntimeLimits>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
     held_tabs: Arc<Mutex<HoldTracker>>,
+    cursor_queues: Mutex<HashMap<String, SearchCursorQueue>>,
     telemetry_tx: broadcast::Sender<TelemetryEvent>,
 }
 
@@ -172,6 +254,7 @@ impl Orchestrator {
     ) -> Arc<Self> {
         let (telemetry_tx, _) = broadcast::channel(512);
         let initial_mode = config.purchase.mode;
+        let initial_limits = RuntimeLimits::from_purchase(&config.purchase);
         Arc::new(Self {
             config,
             registry,
@@ -181,6 +264,11 @@ impl Orchestrator {
             panic_stop: Arc::new(AtomicBool::new(false)),
             keep_chrome_open: Mutex::new(None),
             arm_epoch: AtomicU64::new(0),
+            control_rev: AtomicU64::new(0),
+            limits_rev: AtomicU64::new(0),
+            in_flight_pay_dispatches: Arc::new(AtomicUsize::new(0)),
+            active_pay_claims: Arc::new(Mutex::new(HashMap::new())),
+            active_attempts: Arc::new(Mutex::new(HashSet::new())),
             control: Mutex::new(LiveControl {
                 armed: false,
                 armed_until: None,
@@ -191,11 +279,300 @@ impl Orchestrator {
                 synced_search_count: 0,
                 last_discovery_at: None,
                 auth_error: None,
+                cooldown_until: None,
                 pay_phrase_confirmed: false,
             }),
+            limits: RwLock::new(initial_limits.clone()),
+            initial_limits,
             approvals: Mutex::new(HashMap::new()),
             held_tabs: Arc::new(Mutex::new(HoldTracker::default())),
+            cursor_queues: Mutex::new(HashMap::new()),
             telemetry_tx,
+        })
+    }
+
+    pub fn current_limits(&self) -> RuntimeLimits {
+        self.limits
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn current_limits_rev(&self) -> u64 {
+        self.limits_rev.load(Ordering::Acquire)
+    }
+
+    pub fn initial_limits(&self) -> &RuntimeLimits {
+        &self.initial_limits
+    }
+
+    /// Registers an in-flight event on `search_id` so durable cursor checkpoints never overtake it.
+    pub fn begin_search_event(&self, search_id: &str) -> u64 {
+        if let Ok(mut queues) = self.cursor_queues.lock() {
+            let q = queues.entry(search_id.to_string()).or_default();
+            q.next_seq = q.next_seq.saturating_add(1);
+            let seq = q.next_seq;
+            q.in_flight.push_back((seq, false));
+            seq
+        } else {
+            0
+        }
+    }
+
+    /// Marks an in-flight event done and flushes buffered cursors durably under lock (P2-06 / R2-P2-04).
+    /// When `durable_ok` is false (e.g. `record_feed_item` failed), a barrier is latched at `seq`
+    /// so neither buffered nor subsequent cursors for `search_id` advance past the failed event.
+    pub fn finish_search_event(&self, search_id: &str, seq: u64, durable_ok: bool) {
+        if let Ok(mut queues) = self.cursor_queues.lock() {
+            if let Some(q) = queues.get_mut(search_id) {
+                for (s, done) in &mut q.in_flight {
+                    if *s == seq {
+                        *done = true;
+                        break;
+                    }
+                }
+                if !durable_ok {
+                    // Never advance a cursor past a failed feed-item persistence (buffered OR future)
+                    q.blocked_from_seq = Some(match q.blocked_from_seq {
+                        Some(existing) => existing.min(seq),
+                        None => seq,
+                    });
+                    if let Some(barrier) = q.blocked_from_seq {
+                        q.pending_cursors.retain(|(c_seq, _)| *c_seq < barrier);
+                    }
+                }
+                while q.in_flight.front().is_some_and(|(_, done)| *done) {
+                    q.in_flight.pop_front();
+                }
+                let in_flight_floor = q.in_flight.front().map(|(s, _)| *s);
+                let blocked_floor = match (in_flight_floor, q.blocked_from_seq) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let mut latest: Option<String> = None;
+                while let Some((c_seq, _)) = q.pending_cursors.front() {
+                    if blocked_floor.is_some_and(|floor| *c_seq >= floor) {
+                        break;
+                    }
+                    if let Some((_, cur)) = q.pending_cursors.pop_front() {
+                        latest = Some(cur);
+                    }
+                }
+                if let Some(cur) = latest {
+                    let _ = self.store.upsert_cursor(search_id, &cur, None, true);
+                }
+            }
+        }
+    }
+
+    /// Latches a persistence-failure cursor barrier when an event fails outside `begin_search_event`.
+    fn note_direct_persistence_failure(&self, search_id: &str) {
+        if let Ok(mut queues) = self.cursor_queues.lock() {
+            let q = queues.entry(search_id.to_string()).or_default();
+            if q.in_flight.is_empty() {
+                let barrier = q.next_seq;
+                q.blocked_from_seq = Some(match q.blocked_from_seq {
+                    Some(existing) => existing.min(barrier),
+                    None => barrier,
+                });
+                if let Some(b) = q.blocked_from_seq {
+                    q.pending_cursors.retain(|(c_seq, _)| *c_seq < b);
+                }
+            }
+        }
+    }
+
+    /// Advances a search cursor durably under `cursor_queues` lock so older writes can never overwrite newer ones
+    /// and cursors never advance past a failed feed-item persistence (P2-06 / R2-P2-04).
+    pub fn advance_cursor_ordered(&self, search_id: &str, cursor: &str) {
+        if let Ok(mut queues) = self.cursor_queues.lock() {
+            let persist_now = if let Some(q) = queues.get_mut(search_id) {
+                if q.blocked_from_seq.is_some_and(|b| q.next_seq >= b) {
+                    return;
+                }
+                if q.in_flight.is_empty() {
+                    true
+                } else {
+                    q.pending_cursors
+                        .push_back((q.next_seq, cursor.to_string()));
+                    false
+                }
+            } else {
+                true
+            };
+            if persist_now {
+                let _ = self.store.upsert_cursor(search_id, cursor, None, true);
+            }
+        }
+    }
+
+    /// Updates mutable spend/pacing/hold limits within hard code ceilings.
+    /// Tightening limits is always permitted (and immediately tightens existing holds & cancels
+    /// pending PromptedPay approvals that exceed the new cap); relaxing any limit is refused
+    /// while armed or while unsettled payments exist.
+    pub fn update_limits(&self, patch: RuntimeLimitsPatch) -> Result<RuntimeLimits, String> {
+        self.update_limits_bounded(patch, false)
+    }
+
+    /// Like `update_limits`, optionally capping all limits at the startup `config.json`
+    /// baseline (used by MCP tools to prevent indirect prompt-injection cap escalation).
+    pub fn update_limits_bounded(
+        &self,
+        patch: RuntimeLimitsPatch,
+        cap_at_initial: bool,
+    ) -> Result<RuntimeLimits, String> {
+        let now = Utc::now();
+        // Lock order: control -> limits -> store (deadlock-free; Store never calls back into Orchestrator)
+        let ctrl = self
+            .control
+            .lock()
+            .map_err(|_| "control_lock_poisoned".to_string())?;
+        let still_armed =
+            ctrl.armed && ctrl.armed_until.map(|u| u > now).unwrap_or(false) && !self.is_panicked();
+        let mut guard = self
+            .limits
+            .write()
+            .map_err(|_| "limits_lock_poisoned".to_string())?;
+        let prev = guard.clone();
+        let next = prev.apply_patch(&patch)?;
+        if cap_at_initial && next.relaxes_safety_vs(&self.initial_limits) {
+            return Err("mcp_cannot_exceed_config_limits".to_string());
+        }
+        if next.relaxes_safety_vs(&prev) {
+            if still_armed {
+                return Err("cannot_relax_limits_while_armed".to_string());
+            }
+            match self.store.count_unsettled_payments() {
+                Ok(n) if n > 0 => return Err("unsettled_payment_reconcile_required".to_string()),
+                Err(_) => return Err("store_error_fail_closed".to_string()),
+                Ok(_) => {}
+            }
+        }
+        *guard = next.clone();
+        let new_rev = self.limits_rev.fetch_add(1, Ordering::AcqRel) + 1;
+
+        // P2-04: Update both active AND closing hold deadlines while holding `limits` write lock
+        // (same lock order `limits -> held_tabs` as HoldSlotGuard::commit — eliminates insert/tighten race!)
+        if next.hold_ttl_seconds > 0
+            && (prev.hold_ttl_seconds == 0 || next.hold_ttl_seconds < prev.hold_ttl_seconds)
+        {
+            if let Ok(mut tracker) = self.held_tabs.lock() {
+                for tab in tracker.tabs.values_mut() {
+                    let tightened =
+                        tab.held_at + ChronoDuration::seconds(next.hold_ttl_seconds as i64);
+                    tab.expires_at = Some(match tab.expires_at {
+                        Some(existing) => existing.min(tightened),
+                        None => tightened,
+                    });
+                }
+                for (tab, _) in tracker.closing.values_mut() {
+                    let tightened =
+                        tab.held_at + ChronoDuration::seconds(next.hold_ttl_seconds as i64);
+                    tab.expires_at = Some(match tab.expires_at {
+                        Some(existing) => existing.min(tightened),
+                        None => tightened,
+                    });
+                }
+            }
+        }
+        drop(guard);
+        drop(ctrl);
+
+        // P1-01: Cancel any pending PromptedPay approvals invalidated by per-item, checkout, OR daily cap reductions!
+        let today = utc_day_key(now);
+        let mut cancelled_approvals = Vec::new();
+        if let Ok(mut pending) = self.approvals.lock() {
+            let invalid_ids: Vec<String> = pending
+                .iter()
+                .filter_map(|(aid, ticket)| {
+                    if ticket.summary.total_minor > next.max_checkout_total_minor
+                        || ticket.summary.item_price_minor > next.max_item_price_minor
+                    {
+                        return Some(aid.clone());
+                    }
+                    let usage = self
+                        .store
+                        .get_daily_usage(&today, &ticket.summary.currency)
+                        .ok();
+                    if let Some(u) = usage {
+                        if u.committed_spend_minor.saturating_add(ticket.summary.total_minor)
+                            > next.max_daily_spend_minor
+                            || u.committed_count >= next.max_daily_count
+                        {
+                            return Some(aid.clone());
+                        }
+                    }
+                    None
+                })
+                .collect();
+            for aid in invalid_ids {
+                if let Some(ticket) = pending.remove(&aid) {
+                    let _ = ticket.responder.send(false);
+                    cancelled_approvals.push(aid);
+                }
+            }
+        }
+        for aid in cancelled_approvals {
+            self.emit(
+                "approval_cancelled_limit_reduced",
+                serde_json::json!({ "attempt_id": aid, "limits_rev": new_rev }),
+            );
+        }
+
+        self.emit(
+            "limits_updated",
+            serde_json::json!({ "limits": &next, "limits_rev": new_rev }),
+        );
+        Ok(next)
+    }
+
+    /// Returns a strictly sanitized, non-secret public view of runtime configuration.
+    pub fn public_config_json(&self) -> serde_json::Value {
+        let limits = self.current_limits();
+        serde_json::json!({
+            "tool_version": TOOL_VERSION,
+            "probe_fingerprint": probe_fingerprint(),
+            "markets": self.registry.codes(),
+            "browser": {
+                "active_profile": self.config.active_profile_name(),
+                "available_profiles": self.config.available_profile_names(),
+                "debug_port": self.config.browser.debug_port,
+                "warm_pool_size": self.config.browser.warm_pool_size,
+                "block_heavy_media": self.config.browser.block_heavy_media,
+                "nav_timeout_ms": self.config.browser.nav_timeout_ms,
+                "three_ds_action": self.config.browser.three_ds_action,
+            },
+            "feed": {
+                "base_url": self.config.feed.base_url,
+                "sse_path": self.config.feed.sse_path,
+                "batch_path": self.config.feed.batch_path,
+                "discovery_path": self.config.feed.discovery_path,
+                "discovery_refresh_seconds": self.config.feed.discovery_refresh_seconds,
+                "long_poll_seconds": self.config.feed.long_poll_seconds,
+                "search_allowlist": self.config.feed.search_allowlist,
+                "webhook_rx_enabled": self.config.feed.webhook_rx.enabled,
+                "enable_reselling_export": self.config.feed.enable_reselling_export,
+            },
+            "ui": {
+                "bind_host": self.config.ui.bind_host,
+                "port": self.config.ui.port,
+                "three_ds_audio_chime": self.config.ui.three_ds_audio_chime,
+                "mcp_enabled": self.config.ui.mcp_enabled,
+                "mcp_allow_turbo_arm": self.config.ui.mcp_allow_turbo_arm,
+            },
+            "purchase": {
+                "configured_mode": self.config.purchase.mode,
+                "enable_auto_submit": self.config.purchase.enable_auto_submit,
+                "enable_direct_session": self.config.purchase.enable_direct_session,
+                "max_event_age_ms": self.config.purchase.max_event_age_ms,
+                "arm_duration_seconds": self.config.purchase.arm_duration_seconds,
+                "hide_reposts_window_seconds": self.config.purchase.hide_reposts_window_seconds,
+            },
+            "limits": limits,
+            "config_baseline_limits": self.initial_limits,
+            "hard_ceilings": RuntimeLimits::hard_ceilings_json(),
         })
     }
 
@@ -216,11 +593,24 @@ impl Orchestrator {
         list
     }
 
-    fn try_reserve_hold_slot(&self) -> Option<HoldSlotGuard> {
+    pub fn closing_holds(&self) -> Vec<HeldCheckoutTab> {
+        let mut list: Vec<HeldCheckoutTab> = self
+            .held_tabs
+            .lock()
+            .map(|m| m.closing.values().map(|(t, _)| t.clone()).collect())
+            .unwrap_or_default();
+        list.sort_by_key(|b| std::cmp::Reverse(b.held_at));
+        list
+    }
+
+    fn try_reserve_hold_slot(&self, max_active_holds: usize) -> Option<HoldSlotGuard> {
         let mut tracker = self.held_tabs.lock().ok()?;
-        if tracker.tabs.len().saturating_add(tracker.in_flight)
-            >= self.config.purchase.max_active_holds
-        {
+        let occupied = tracker
+            .tabs
+            .len()
+            .saturating_add(tracker.closing.len())
+            .saturating_add(tracker.in_flight);
+        if occupied >= max_active_holds {
             return None;
         }
         tracker.in_flight += 1;
@@ -242,15 +632,61 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Releases a held tab safely: keeps capacity occupied in `closing` until BOTH browser tab
+    /// closure AND SQLite persistence succeed (P2-03).
     pub async fn release_held_tab(&self, attempt_id: &str, reason: &str) -> Result<(), String> {
-        let removed = self
-            .held_tabs
-            .lock()
-            .ok()
-            .and_then(|mut m| m.tabs.remove(attempt_id))
-            .ok_or_else(|| "held_tab_not_found".to_string())?;
-        let _ = self.executor.close_tab(&removed.target_id).await;
-        let _ = self.store.release_held_attempt(attempt_id, reason);
+        let (tab, already_closed) = {
+            let mut tracker = self
+                .held_tabs
+                .lock()
+                .map_err(|_| "hold_tracker_poisoned".to_string())?;
+            if let Some(active) = tracker.tabs.remove(attempt_id) {
+                tracker
+                    .closing
+                    .insert(attempt_id.to_string(), (active.clone(), false));
+                (active, false)
+            } else if let Some((closing_tab, closed)) = tracker.closing.get(attempt_id).cloned() {
+                (closing_tab, closed)
+            } else {
+                return Err("held_tab_not_found".to_string());
+            }
+        };
+
+        if !already_closed {
+            if let Err(err) = self.executor.close_tab(&tab.target_id).await {
+                // Failed browser closure: hold `limits` read lock ACROSS `held_tabs` restoration
+                // (lock order `limits -> held_tabs`, eliminating P2-03/P2-04 race!).
+                let limits_guard = self.limits.read().unwrap_or_else(|e| e.into_inner());
+                let live_ttl = limits_guard.hold_ttl_seconds;
+                let mut restored = tab;
+                if live_ttl > 0 {
+                    let tightened = restored.held_at + ChronoDuration::seconds(live_ttl as i64);
+                    restored.expires_at = Some(match restored.expires_at {
+                        Some(old) => old.min(tightened),
+                        None => tightened,
+                    });
+                }
+                if let Ok(mut tracker) = self.held_tabs.lock() {
+                    tracker.closing.remove(attempt_id);
+                    tracker.tabs.insert(attempt_id.to_string(), restored);
+                }
+                drop(limits_guard);
+                return Err(format!("close_tab_failed:{err}"));
+            }
+            if let Ok(mut tracker) = self.held_tabs.lock() {
+                if let Some((_, closed_flag)) = tracker.closing.get_mut(attempt_id) {
+                    *closed_flag = true;
+                }
+            }
+        }
+
+        if let Err(e) = self.store.release_held_attempt(attempt_id, reason) {
+            return Err(format!("release_persist_failed:{e}"));
+        }
+
+        if let Ok(mut tracker) = self.held_tabs.lock() {
+            tracker.closing.remove(attempt_id);
+        }
         self.emit(
             "hold_released",
             serde_json::json!({ "attempt_id": attempt_id, "reason": reason }),
@@ -258,14 +694,15 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Releases and closes any `FastHold` tabs whose `expires_at` has elapsed.
+    /// Releases and closes expired `FastHold` tabs AND retries any `closing` records whose
+    /// browser tab already closed but SQLite release previously failed (P2-03 / R2-P2-02).
     pub async fn reap_expired_holds(&self) -> usize {
         let now = Utc::now();
-        let expired: Vec<HeldCheckoutTab> = self
+        let (expired_ids, retry_closing_ids): (Vec<String>, Vec<String>) = self
             .held_tabs
             .lock()
-            .map(|mut tracker| {
-                let ids: Vec<String> = tracker
+            .map(|tracker| {
+                let exp = tracker
                     .tabs
                     .iter()
                     .filter_map(|(k, v)| {
@@ -274,47 +711,89 @@ impl Orchestrator {
                             .map(|_| k.clone())
                     })
                     .collect();
-                ids.into_iter()
-                    .filter_map(|id| tracker.tabs.remove(&id))
-                    .collect()
+                let retry = tracker
+                    .closing
+                    .iter()
+                    .filter(|(_, (_, closed))| *closed)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                (exp, retry)
             })
             .unwrap_or_default();
 
-        let count = expired.len();
-        for tab in expired {
-            let _ = self.executor.close_tab(&tab.target_id).await;
-            let _ = self
-                .store
-                .release_held_attempt(&tab.attempt_id, "hold_ttl_expired");
-            self.emit(
-                "hold_released",
-                serde_json::json!({ "attempt_id": tab.attempt_id, "reason": "hold_ttl_expired" }),
-            );
+        let mut reaped = 0usize;
+        for aid in expired_ids {
+            match self.release_held_tab(&aid, "hold_ttl_expired").await {
+                Ok(()) => reaped += 1,
+                Err(e) => {
+                    tracing::warn!(attempt_id = %aid, error = %e, "failed to reap expired held tab; retaining hold capacity");
+                }
+            }
         }
-        count
+        for aid in retry_closing_ids {
+            match self.release_held_tab(&aid, "hold_release_retry").await {
+                Ok(()) => reaped += 1,
+                Err(e) => {
+                    tracing::warn!(attempt_id = %aid, error = %e, "failed to retry closing hold persistence");
+                }
+            }
+        }
+        reaped
     }
 
-    /// Removes a held tab record when the user closes the Chrome tab directly.
+    /// Handles external Chrome tab closure safely: moves the hold into `closing` with
+    /// `tab_closed = true` and frees capacity ONLY after SQLite release succeeds (P2-03).
     pub fn evict_held_target(&self, target_id: &str) -> bool {
-        let removed = self.held_tabs.lock().ok().and_then(|mut tracker| {
-            let key = tracker
+        let found = self.held_tabs.lock().ok().and_then(|mut tracker| {
+            if let Some(key) = tracker
                 .tabs
                 .iter()
                 .find(|(_, v)| v.target_id == target_id)
-                .map(|(k, _)| k.clone())?;
-            tracker.tabs.remove(&key)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(tab) = tracker.tabs.remove(&key) {
+                    tracker.closing.insert(key.clone(), (tab.clone(), true));
+                    return Some((key, tab));
+                }
+            }
+            if let Some(key) = tracker
+                .closing
+                .iter()
+                .find(|(_, (v, _))| v.target_id == target_id)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some((tab, closed)) = tracker.closing.get_mut(&key) {
+                    *closed = true;
+                    return Some((key, tab.clone()));
+                }
+            }
+            None
         });
-        if let Some(tab) = removed {
-            let _ = self
-                .store
-                .release_held_attempt(&tab.attempt_id, "tab_closed_externally");
-            self.emit(
-                "hold_released",
-                serde_json::json!({ "attempt_id": tab.attempt_id, "reason": "tab_closed_externally" }),
-            );
-            true
-        } else {
-            false
+        let Some((aid, tab)) = found else {
+            return false;
+        };
+        match self
+            .store
+            .release_held_attempt(&tab.attempt_id, "tab_closed_externally")
+        {
+            Ok(_) => {
+                if let Ok(mut tracker) = self.held_tabs.lock() {
+                    tracker.closing.remove(&aid);
+                }
+                self.emit(
+                    "hold_released",
+                    serde_json::json!({ "attempt_id": tab.attempt_id, "reason": "tab_closed_externally" }),
+                );
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    attempt_id = %tab.attempt_id,
+                    error = %e,
+                    "failed to persist external tab closure; retaining hold capacity in closing state"
+                );
+                false
+            }
         }
     }
 
@@ -363,16 +842,20 @@ impl Orchestrator {
         self.arm_epoch.load(Ordering::Acquire)
     }
 
-    /// Instant in-memory Panic kill switch — checked on every probe loop and right before every click.
+    /// Instant in-memory Panic kill switch — all control revision updates serialized under `control` lock (P1-02).
     pub fn trigger_panic(&self, reason: impl Into<String>) {
         let reason_str = reason.into();
         self.panic_stop.store(true, Ordering::Release);
-        self.arm_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut ctrl) = self.control.lock() {
+            self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+            self.control_rev.fetch_add(1, Ordering::AcqRel);
             ctrl.armed = false;
             ctrl.armed_until = None;
             ctrl.pay_phrase_confirmed = false;
             ctrl.panic_reason = Some(reason_str.clone());
+        } else {
+            self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+            self.control_rev.fetch_add(1, Ordering::AcqRel);
         }
         if let Ok(mut pending) = self.approvals.lock() {
             for (_, ticket) in pending.drain() {
@@ -383,26 +866,76 @@ impl Orchestrator {
         self.emit("panic", serde_json::json!({ "reason": reason_str }));
     }
 
+    /// Clears panic stop while guaranteeing the engine remains strictly disarmed (P1-02).
     pub fn clear_panic(&self) {
-        self.panic_stop.store(false, Ordering::Release);
         if let Ok(mut ctrl) = self.control.lock() {
+            self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+            self.control_rev.fetch_add(1, Ordering::AcqRel);
+            ctrl.armed = false;
+            ctrl.armed_until = None;
+            ctrl.pay_phrase_confirmed = false;
             ctrl.panic_reason = None;
+            self.panic_stop.store(false, Ordering::Release);
+        } else {
+            self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+            self.control_rev.fetch_add(1, Ordering::AcqRel);
+            self.panic_stop.store(false, Ordering::Release);
         }
-        self.emit("panic_cleared", serde_json::json!({}));
+        self.emit("panic_cleared", serde_json::json!({ "armed": false }));
     }
 
     pub fn is_panicked(&self) -> bool {
         self.panic_stop.load(Ordering::Acquire)
     }
 
-    pub fn disarm(&self, reason: &str) {
-        self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+    /// Disarms immediately under `control` lock, invalidates arm epoch, cancels pending PromptedPay
+    /// approvals, and returns the count of already-dispatched post-CAS payment operations (P1-04).
+    pub fn disarm(&self, reason: &str) -> usize {
+        let in_flight = {
+            if let Ok(mut ctrl) = self.control.lock() {
+                self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+                self.control_rev.fetch_add(1, Ordering::AcqRel);
+                ctrl.armed = false;
+                ctrl.armed_until = None;
+                ctrl.pay_phrase_confirmed = false;
+            } else {
+                self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+                self.control_rev.fetch_add(1, Ordering::AcqRel);
+            }
+            self.in_flight_pay_dispatches.load(Ordering::Acquire)
+        };
+        if let Ok(mut pending) = self.approvals.lock() {
+            for (_, ticket) in pending.drain() {
+                let _ = ticket.responder.send(false);
+            }
+        }
+        self.emit(
+            "disarmed",
+            serde_json::json!({
+                "reason": reason,
+                "in_flight_pay_dispatches": in_flight
+            }),
+        );
+        in_flight
+    }
+
+    /// Records a fatal feed auth or account-fingerprint mismatch fail-closed (R2-P1-02).
+    pub fn record_auth_error(&self, err: impl Into<String>) {
+        let err_str = err.into();
         if let Ok(mut ctrl) = self.control.lock() {
+            self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+            self.control_rev.fetch_add(1, Ordering::AcqRel);
+            ctrl.auth_error = Some(err_str.clone());
             ctrl.armed = false;
             ctrl.armed_until = None;
             ctrl.pay_phrase_confirmed = false;
         }
-        self.emit("disarmed", serde_json::json!({ "reason": reason }));
+        if let Ok(mut pending) = self.approvals.lock() {
+            for (_, ticket) in pending.drain() {
+                let _ = ticket.responder.send(false);
+            }
+        }
+        self.emit("auth_failed", serde_json::json!({ "error": err_str }));
     }
 
     pub fn arm(
@@ -411,9 +944,22 @@ impl Orchestrator {
         duration_secs: Option<u32>,
         confirm_phrase: Option<&str>,
     ) -> Result<DateTime<Utc>, String> {
-        if self.is_panicked() {
-            return Err("panic_stop_active_clear_first".to_string());
-        }
+        let secs = validate_arm_duration_seconds(
+            duration_secs.unwrap_or(self.config.purchase.arm_duration_seconds),
+        )?;
+        let start_rev = {
+            let ctrl = self
+                .control
+                .lock()
+                .map_err(|_| "control_lock_poisoned".to_string())?;
+            if self.is_panicked() {
+                return Err("panic_stop_active_clear_first".to_string());
+            }
+            if ctrl.auth_error.is_some() {
+                return Err("feed_auth_or_account_error".to_string());
+            }
+            self.control_rev.load(Ordering::Acquire)
+        };
         if mode != ExecutionMode::OpenInstant {
             match self.store.count_unsettled_payments() {
                 Ok(n) if n > 0 => {
@@ -423,7 +969,8 @@ impl Orchestrator {
                 Ok(_) => {}
             }
         }
-        if let Some(gate) = self.rules.pay_gate_reason(mode) {
+        let limits = self.current_limits();
+        if let Some(gate) = self.rules.pay_gate_reason_for_limits(mode, &limits) {
             return Err(gate.to_string());
         }
         if mode == ExecutionMode::TurboAutoPay && confirm_phrase != Some("PAY") {
@@ -431,8 +978,13 @@ impl Orchestrator {
         }
 
         let fp = probe_fingerprint();
+        let doctor_profile = self.config.doctor_profile_key();
         for code in self.registry.codes() {
-            let pass = self.store.get_doctor_pass(code).ok().flatten();
+            let pass = self
+                .store
+                .get_doctor_pass_for_profile(&doctor_profile, code)
+                .ok()
+                .flatten();
             self.registry
                 .mode_allowed(
                     code,
@@ -445,18 +997,35 @@ impl Orchestrator {
                 .map_err(|r| format!("{code}:{r}"))?;
         }
 
-        let secs = duration_secs
-            .unwrap_or(self.config.purchase.arm_duration_seconds)
-            .clamp(10, CAP_ARM_DURATION_SECONDS);
-        let until = Utc::now() + ChronoDuration::seconds(i64::from(secs));
-
-        let new_epoch = self.arm_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut ctrl) = self.control.lock() {
+        // Atomic final validation + state commit under control lock (eliminates P1-02 & R2-P1-02 races!)
+        let (until, new_epoch) = {
+            let mut ctrl = self
+                .control
+                .lock()
+                .map_err(|_| "control_lock_poisoned".to_string())?;
+            if self.is_panicked() {
+                return Err("panic_stop_active_clear_first".to_string());
+            }
+            if ctrl.auth_error.is_some() {
+                return Err("feed_auth_or_account_error".to_string());
+            }
+            if self.control_rev.load(Ordering::Acquire) != start_rev {
+                return Err("control_state_changed_during_arm".to_string());
+            }
+            let live_limits = self.current_limits();
+            if let Some(gate) = self.rules.pay_gate_reason_for_limits(mode, &live_limits) {
+                return Err(gate.to_string());
+            }
+            let until = Utc::now() + ChronoDuration::seconds(i64::from(secs));
+            let new_epoch = self.arm_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.control_rev.fetch_add(1, Ordering::AcqRel);
             ctrl.mode = mode;
             ctrl.armed = true;
             ctrl.armed_until = Some(until);
             ctrl.pay_phrase_confirmed = mode == ExecutionMode::TurboAutoPay;
-        }
+            (until, new_epoch)
+        };
+
         self.emit(
             "armed",
             serde_json::json!({
@@ -472,15 +1041,28 @@ impl Orchestrator {
         if mode == ExecutionMode::TurboAutoPay && !self.config.purchase.enable_auto_submit {
             return Err("pay_not_enabled".to_string());
         }
+        let mut disarmed_on_switch = false;
         if let Ok(mut ctrl) = self.control.lock() {
-            if mode != ExecutionMode::TurboAutoPay {
-                // Leaving TurboAutoPay ALWAYS clears PAY phrase confirmation!
-                ctrl.pay_phrase_confirmed = false;
-            } else if !ctrl.pay_phrase_confirmed {
+            if ctrl.mode != mode {
+                // Switching execution mode ALWAYS disarms & invalidates in-flight epochs
+                // so a lower-privilege armed window (e.g. OpenInstant) cannot escalate silently.
                 ctrl.armed = false;
                 ctrl.armed_until = None;
+                ctrl.pay_phrase_confirmed = false;
+                ctrl.mode = mode;
+                disarmed_on_switch = true;
+                self.arm_epoch.fetch_add(1, Ordering::AcqRel);
+                self.control_rev.fetch_add(1, Ordering::AcqRel);
+            } else if mode != ExecutionMode::TurboAutoPay {
+                ctrl.pay_phrase_confirmed = false;
             }
-            ctrl.mode = mode;
+        }
+        if disarmed_on_switch {
+            if let Ok(mut pending) = self.approvals.lock() {
+                for (_, ticket) in pending.drain() {
+                    let _ = ticket.responder.send(false);
+                }
+            }
         }
         self.emit("mode_changed", serde_json::json!({ "mode": mode.as_str() }));
         Ok(())
@@ -504,14 +1086,113 @@ impl Orchestrator {
         }
     }
 
+    /// Records a Vinted 429 cooldown IMMEDIATELY in memory (preventing post-CAS dispatch races)
+    /// and persists to SQLite, disarming fail-closed if persistence fails (R2-P1-01 / R2-P2-05).
     pub fn record_vinted_rate_limit(&self, retry_after_secs: u64, reason: &str) {
         let now = Utc::now();
-        if let Ok(cd) = self
+        let clamped = retry_after_secs.clamp(15, 3600);
+        let candidate_until = now + ChronoDuration::seconds(clamped as i64);
+        if let Ok(mut ctrl) = self.control.lock() {
+            ctrl.cooldown_until = Some(match ctrl.cooldown_until {
+                Some(existing) if existing > candidate_until => existing,
+                _ => candidate_until,
+            });
+        }
+        match self
             .store
             .set_rate_limit_cooldown(retry_after_secs, reason, now)
         {
-            self.emit("rate_limit_cooldown", serde_json::json!(cd));
+            Ok(cd) => {
+                if let Some(until) = cd.until {
+                    if let Ok(mut ctrl) = self.control.lock() {
+                        ctrl.cooldown_until = Some(match ctrl.cooldown_until {
+                            Some(existing) if existing > until => existing,
+                            _ => until,
+                        });
+                    }
+                }
+                self.emit("rate_limit_cooldown", serde_json::json!(cd));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to persist Vinted 429 cooldown; disarming fail-closed");
+                self.disarm("cooldown_persistence_failed");
+            }
         }
+    }
+
+    pub fn clear_cooldown(&self) -> Result<(), String> {
+        self.store
+            .clear_rate_limit_cooldown()
+            .map_err(|e| e.to_string())?;
+        let _ = self.store.reset_consecutive_failures();
+        if let Ok(mut ctrl) = self.control.lock() {
+            ctrl.cooldown_until = None;
+        }
+        self.emit("cooldown_cleared", serde_json::json!({}));
+        Ok(())
+    }
+
+    /// Coordinated operator reconciliation: serialized under `control` lock against `claim_pay_click`
+    /// and `authorize_dispatch` so no reconciliation can run while ANY payment dispatch is active
+    /// (preventing both active-claim mutation R2-P2-09 AND post-authorization daily-budget bypass),
+    /// and removes manually paid FastHold tabs from active/closing trackers (R2-P2-03).
+    pub fn reconcile_attempt_detailed(
+        &self,
+        attempt_id: &str,
+        confirmed_paid: bool,
+        order_id: Option<&str>,
+        actual_total_minor: Option<i64>,
+        paid_day_key: Option<&str>,
+    ) -> Result<(), StoreError> {
+        // Lock order: control -> active_pay_claims / active_attempts -> store -> held_tabs
+        let _ctrl = self.control.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let (attempt_in_flight, pay_dispatch_active, allow_pay_claimed) = {
+            let claims = self
+                .active_pay_claims
+                .lock()
+                .map_err(|_| StoreError::LockPoisoned)?;
+            let attempts = self
+                .active_attempts
+                .lock()
+                .map_err(|_| StoreError::LockPoisoned)?;
+            let in_flight = claims.contains_key(attempt_id) || attempts.contains(attempt_id);
+            let pay_active = !claims.is_empty();
+            let allow = claims.is_empty() && attempts.is_empty();
+            (in_flight, pay_active, allow)
+        };
+        if attempt_in_flight {
+            return Err(StoreError::InvalidReconcileState(
+                "attempt_in_flight".to_string(),
+            ));
+        }
+        if pay_dispatch_active {
+            return Err(StoreError::InvalidReconcileState(
+                "pay_dispatch_in_flight".to_string(),
+            ));
+        }
+        self.store.reconcile_attempt_with_options(
+            attempt_id,
+            confirmed_paid,
+            order_id,
+            actual_total_minor,
+            paid_day_key,
+            allow_pay_claimed,
+        )?;
+        // Bump limits_rev under control lock so any concurrent post-claim state sees the budget update
+        self.limits_rev.fetch_add(1, Ordering::AcqRel);
+        drop(_ctrl);
+        if let Ok(mut tracker) = self.held_tabs.lock() {
+            tracker.tabs.remove(attempt_id);
+            tracker.closing.remove(attempt_id);
+        }
+        self.emit(
+            "attempt_reconciled",
+            serde_json::json!({
+                "attempt_id": attempt_id,
+                "confirmed_paid": confirmed_paid
+            }),
+        );
+        Ok(())
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
@@ -527,23 +1208,33 @@ impl Orchestrator {
             .store
             .get_daily_usage(&day_key, primary_cur)
             .unwrap_or_default();
+        let limits = self.current_limits();
         let seven_day = self
             .store
             .seven_day_summary(
                 now,
                 primary_cur,
-                self.rules.max_daily_spend_minor(),
-                self.rules.max_daily_count(),
+                limits.max_daily_spend_minor,
+                limits.max_daily_count,
             )
             .unwrap_or_default();
-        let unsettled_payments = self.store.count_unsettled_payments().unwrap_or(1);
+        let unsettled_attempts = self.store.list_unsettled_attempts().unwrap_or_default();
+        let unsettled_payments = self
+            .store
+            .count_unsettled_payments()
+            .unwrap_or_else(|_| unsettled_attempts.len().max(1) as u32);
         let fp = probe_fingerprint();
+        let doctor_profile = self.config.doctor_profile_key();
         let doctor_status = self
             .registry
             .profiles()
             .into_iter()
             .map(|prof| {
-                let pass = self.store.get_doctor_pass(&prof.code).ok().flatten();
+                let pass = self
+                    .store
+                    .get_doctor_pass_for_profile(&doctor_profile, &prof.code)
+                    .ok()
+                    .flatten();
                 MarketDoctorStatus {
                     market: prof.code.clone(),
                     hold_current: doctor_pass_is_current(
@@ -614,6 +1305,7 @@ impl Orchestrator {
             ));
 
         let active_holds = self.active_holds();
+        let closing_holds = self.closing_holds();
 
         RuntimeSnapshot {
             armed,
@@ -628,8 +1320,9 @@ impl Orchestrator {
             last_discovery_at,
             warm_tab_count: self.executor.warm_tab_count(),
             active_holds,
-            max_active_holds: self.config.purchase.max_active_holds,
-            hold_ttl_seconds: self.config.purchase.hold_ttl_seconds,
+            closing_holds,
+            max_active_holds: limits.max_active_holds,
+            hold_ttl_seconds: limits.hold_ttl_seconds,
             hide_reposts_window_seconds: self.config.purchase.hide_reposts_window_seconds,
             markets: self.registry.codes().to_vec(),
             active_profile: self.config.active_profile_name(),
@@ -638,50 +1331,59 @@ impl Orchestrator {
             three_ds_action: self.config.browser.three_ds_action,
             three_ds_audio_chime: self.config.ui.three_ds_audio_chime,
             unsettled_payments,
+            unsettled_attempts,
+            in_flight_pay_dispatches: self.in_flight_pay_dispatches.load(Ordering::Acquire),
             doctor_status,
             seven_day,
             daily_usage,
-            max_daily_spend_minor: self.rules.max_daily_spend_minor(),
-            max_daily_count: self.rules.max_daily_count(),
+            max_daily_spend_minor: limits.max_daily_spend_minor,
+            max_daily_count: limits.max_daily_count,
             hourly_checkouts,
-            max_hourly_checkouts: self.rules.max_hourly_checkouts(),
+            max_hourly_checkouts: limits.max_hourly_checkouts,
             consecutive_failures,
-            max_consecutive_failures: self.rules.max_consecutive_failures(),
+            max_consecutive_failures: limits.max_consecutive_failures,
             cooldown,
             pending_approvals,
             feed_blocked: auth_error.is_some(),
             auth_error,
             auto_submit_configured: self.config.purchase.enable_auto_submit,
             reselling_export_enabled: self.config.feed.enable_reselling_export,
+            mcp_enabled: self.config.ui.mcp_enabled,
+            mcp_allow_turbo_arm: self.config.ui.mcp_allow_turbo_arm,
+            limits,
             tool_version: TOOL_VERSION.to_string(),
             probe_fingerprint: fp.to_string(),
         }
     }
 
     pub async fn handle_feed_message(self: &Arc<Self>, msg: FeedMessage) {
-        self.handle_feed_message_with_mode(msg, None).await;
+        let _ = self.handle_feed_message_with_mode(msg, None).await;
     }
 
+    /// Processes a feed message and returns `true` if durable item persistence succeeded (R2-P2-04).
     pub async fn handle_feed_message_with_mode(
         self: &Arc<Self>,
         msg: FeedMessage,
         pinned_mode_epoch: Option<(ExecutionMode, u64)>,
-    ) {
+    ) -> bool {
         match msg {
             FeedMessage::TransportActive(t) => {
                 if let Ok(mut ctrl) = self.control.lock() {
                     ctrl.transport = t;
                 }
                 self.emit("transport", serde_json::json!({ "transport": t.as_str() }));
+                true
             }
             FeedMessage::CursorAdvance { search_id, cursor } => {
-                let _ = self.store.upsert_cursor(&search_id, &cursor, None, true);
+                self.advance_cursor_ordered(&search_id, &cursor);
+                true
             }
             FeedMessage::Heartbeat { transport, at } => {
                 if let Ok(mut ctrl) = self.control.lock() {
                     ctrl.transport = transport;
                     ctrl.last_heartbeat = Some(at);
                 }
+                true
             }
             FeedMessage::SearchesSynced { search_ids, at } => {
                 let count = search_ids.len();
@@ -690,19 +1392,22 @@ impl Orchestrator {
                     "searches_synced",
                     serde_json::json!({ "count": count, "search_ids": search_ids }),
                 );
+                true
             }
             FeedMessage::AuthFailed(err) | FeedMessage::AccountFingerprintMismatch(err) => {
-                self.arm_epoch.fetch_add(1, Ordering::AcqRel);
-                if let Ok(mut ctrl) = self.control.lock() {
-                    ctrl.auth_error = Some(err.clone());
-                    ctrl.armed = false;
-                    ctrl.armed_until = None;
-                }
-                self.emit("auth_failed", serde_json::json!({ "error": err }));
+                self.record_auth_error(err);
+                true
             }
             FeedMessage::Event(event) => {
-                self.process_feed_event_with_mode(event, pinned_mode_epoch)
-                    .await;
+                let search_id = event.search_id.clone();
+                let durable_ok = self
+                    .process_feed_event_checked(event, pinned_mode_epoch)
+                    .await
+                    .1;
+                if !durable_ok {
+                    self.note_direct_persistence_failure(&search_id);
+                }
+                durable_ok
             }
         }
     }
@@ -713,18 +1418,29 @@ impl Orchestrator {
 
     pub async fn process_feed_event_with_mode(
         self: &Arc<Self>,
-        mut event: FeedEvent,
+        event: FeedEvent,
         pinned_mode_epoch: Option<(ExecutionMode, u64)>,
     ) -> Vec<ExecutionReport> {
+        self.process_feed_event_checked(event, pinned_mode_epoch)
+            .await
+            .0
+    }
+
+    async fn process_feed_event_checked(
+        self: &Arc<Self>,
+        mut event: FeedEvent,
+        pinned_mode_epoch: Option<(ExecutionMode, u64)>,
+    ) -> (Vec<ExecutionReport>, bool) {
         event
             .items
             .sort_by_key(|item| std::cmp::Reverse(item.is_pre_alert));
 
         let mut scratch = MatchScratch::with_capacity(128);
         let mut reports = Vec::new();
+        let mut all_durable = true;
 
         for item in event.items {
-            if let Some(report) = self
+            let (maybe_report, item_durable) = self
                 .process_single_item(
                     &event.event_id,
                     event.detected_at,
@@ -736,12 +1452,15 @@ impl Orchestrator {
                     pinned_mode_epoch,
                     &mut scratch,
                 )
-                .await
-            {
+                .await;
+            if !item_durable {
+                all_durable = false;
+            }
+            if let Some(report) = maybe_report {
                 reports.push(report);
             }
         }
-        reports
+        (reports, all_durable)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -756,11 +1475,12 @@ impl Orchestrator {
         item: &FeedItem,
         pinned_mode_epoch: Option<(ExecutionMode, u64)>,
         scratch: &mut MatchScratch,
-    ) -> Option<ExecutionReport> {
+    ) -> (Option<ExecutionReport>, bool) {
         let now = Utc::now();
         let (mode, arm_epoch) = pinned_mode_epoch.unwrap_or_else(|| self.current_mode_and_epoch());
+        let limits = self.current_limits();
 
-        // 1. Pre-compiled hot-path rule evaluation (< 50 µs)
+        // 1. Pre-compiled hot-path rule evaluation (< 50 µs) honoring live runtime limits
         let match_input = MatchInput {
             search_id: &item.search_id,
             market: &item.market,
@@ -779,7 +1499,13 @@ impl Orchestrator {
             is_pre_alert: item.is_pre_alert,
             detected_at,
         };
-        let decision = self.rules.evaluate(&match_input, now, scratch);
+        let decision = self.rules.evaluate_with_limits(
+            &match_input,
+            now,
+            scratch,
+            limits.max_item_price_minor,
+            limits.max_checkout_total_minor,
+        );
         let matched_at_us = now_us();
 
         // 2. Durable idempotent persistence of feed item
@@ -801,11 +1527,11 @@ impl Orchestrator {
             Ok(v) => v,
             Err(e) => {
                 tracing::error!(error = %e, "failed to record feed item");
-                return None;
+                return (None, false);
             }
         };
         if !is_new {
-            return None;
+            return (None, true);
         }
 
         let trace_id = Uuid::new_v4().to_string();
@@ -852,54 +1578,68 @@ impl Orchestrator {
                 outcome: format!("skipped:{primary}"),
                 ..Default::default()
             });
-            return None;
+            return (None, true);
         }
 
-        // 4. Pre-execution guardrails (includes arm, epoch, panic, AND 429 cooldown fail-closed!)
+        // 4. Pre-execution guardrails (includes arm, epoch, panic, auth_error, AND 429 cooldown fail-closed!)
         if let Some(stop) = self.stop_reason(mode, arm_epoch) {
-            return self.record_pre_exec_skip(
-                &item_key,
-                event_id,
-                item,
-                mode,
-                transport,
-                trace_id,
-                received_at_us,
-                matched_at_us,
-                stop,
+            return (
+                self.record_pre_exec_skip(
+                    &item_key,
+                    event_id,
+                    item,
+                    mode,
+                    transport,
+                    trace_id,
+                    received_at_us,
+                    matched_at_us,
+                    stop,
+                ),
+                true,
             );
         }
 
         let Some(profile) = self.registry.profile(&item.market).cloned() else {
-            return self.record_pre_exec_skip(
-                &item_key,
-                event_id,
-                item,
-                mode,
-                transport,
-                trace_id,
-                received_at_us,
-                matched_at_us,
-                "market_not_bound",
+            return (
+                self.record_pre_exec_skip(
+                    &item_key,
+                    event_id,
+                    item,
+                    mode,
+                    transport,
+                    trace_id,
+                    received_at_us,
+                    matched_at_us,
+                    "market_not_bound",
+                ),
+                true,
             );
         };
 
         // P0 ORIGIN GUARD: validate listing URL matches market origin + item_id BEFORE any tab or navigation
         if !is_allowed_listing_url(&item.url, &item.item_id, &profile) {
-            return self.record_pre_exec_skip(
-                &item_key,
-                event_id,
-                item,
-                mode,
-                transport,
-                trace_id,
-                received_at_us,
-                matched_at_us,
-                "listing_url_origin_blocked",
+            return (
+                self.record_pre_exec_skip(
+                    &item_key,
+                    event_id,
+                    item,
+                    mode,
+                    transport,
+                    trace_id,
+                    received_at_us,
+                    matched_at_us,
+                    "listing_url_origin_blocked",
+                ),
+                true,
             );
         }
 
-        let doctor_pass = self.store.get_doctor_pass(&profile.code).ok().flatten();
+        let doctor_profile = self.config.doctor_profile_key();
+        let doctor_pass = self
+            .store
+            .get_doctor_pass_for_profile(&doctor_profile, &profile.code)
+            .ok()
+            .flatten();
         if let Err(reason) = self.registry.mode_allowed(
             &profile.code,
             mode.requires_hold_doctor(),
@@ -908,35 +1648,41 @@ impl Orchestrator {
             TOOL_VERSION,
             probe_fingerprint(),
         ) {
-            return self.record_pre_exec_skip(
-                &item_key,
-                event_id,
-                item,
-                mode,
-                transport,
-                trace_id,
-                received_at_us,
-                matched_at_us,
-                reason,
+            return (
+                self.record_pre_exec_skip(
+                    &item_key,
+                    event_id,
+                    item,
+                    mode,
+                    transport,
+                    trace_id,
+                    received_at_us,
+                    matched_at_us,
+                    reason,
+                ),
+                true,
             );
         }
 
         // Consecutive failures auto-pause check
-        let max_fail = self.rules.max_consecutive_failures();
+        let max_fail = limits.max_consecutive_failures;
         if max_fail > 0 {
             if let Ok(fails) = self.store.consecutive_failures() {
                 if fails >= max_fail {
                     self.disarm("consecutive_failures_paused");
-                    return self.record_pre_exec_skip(
-                        &item_key,
-                        event_id,
-                        item,
-                        mode,
-                        transport,
-                        trace_id,
-                        received_at_us,
-                        matched_at_us,
-                        "consecutive_failures_paused",
+                    return (
+                        self.record_pre_exec_skip(
+                            &item_key,
+                            event_id,
+                            item,
+                            mode,
+                            transport,
+                            trace_id,
+                            received_at_us,
+                            matched_at_us,
+                            "consecutive_failures_paused",
+                        ),
+                        true,
                     );
                 }
             }
@@ -952,27 +1698,8 @@ impl Orchestrator {
                 self.config.purchase.hide_reposts_window_seconds,
                 now,
             ) {
-                return self.record_pre_exec_skip(
-                    &item_key,
-                    event_id,
-                    item,
-                    mode,
-                    transport,
-                    trace_id,
-                    received_at_us,
-                    matched_at_us,
-                    "repost_suppressed",
-                );
-            }
-        }
-
-        // FastHold Auto-Reserve concurrency ceiling (reaps expired holds & atomically reserves slot!)
-        let hold_slot_guard = if mode == ExecutionMode::FastHold {
-            let _ = self.reap_expired_holds().await;
-            match self.try_reserve_hold_slot() {
-                Some(g) => Some(g),
-                None => {
-                    return self.record_pre_exec_skip(
+                return (
+                    self.record_pre_exec_skip(
                         &item_key,
                         event_id,
                         item,
@@ -981,7 +1708,32 @@ impl Orchestrator {
                         trace_id,
                         received_at_us,
                         matched_at_us,
-                        "max_active_holds_reached",
+                        "repost_suppressed",
+                    ),
+                    true,
+                );
+            }
+        }
+
+        // FastHold Auto-Reserve concurrency ceiling (reaps expired holds & atomically reserves slot!)
+        let hold_slot_guard = if mode == ExecutionMode::FastHold {
+            let _ = self.reap_expired_holds().await;
+            match self.try_reserve_hold_slot(limits.max_active_holds) {
+                Some(g) => Some(g),
+                None => {
+                    return (
+                        self.record_pre_exec_skip(
+                            &item_key,
+                            event_id,
+                            item,
+                            mode,
+                            transport,
+                            trace_id,
+                            received_at_us,
+                            matched_at_us,
+                            "max_active_holds_reached",
+                        ),
+                        true,
                     );
                 }
             }
@@ -990,14 +1742,13 @@ impl Orchestrator {
         };
 
         // 5. ATOMIC ADMISSION GATE (P1 #2 & #3):
-        // Single SQLite `BEGIN IMMEDIATE` tx atomically verifies & claims:
-        // - Cross-search `(market, item_id)` dedup
-        // - Rolling 60-min `max_hourly_checkouts` + `min_seconds_between_attempts` pacing
-        // - Daily spend + global daily count caps & conservative budget reservation (Pay modes)
         let day_key = utc_day_key(now);
         let counts_as_checkout = mode != ExecutionMode::OpenInstant;
         let needs_budget = matches!(mode, ExecutionMode::PromptedPay | ExecutionMode::TurboAutoPay);
-        let reserve_amt = self.rules.reservation_amount_minor(item.price_minor);
+        let reserve_amt = CompiledEngine::reservation_amount_minor_for_limits(
+            limits.max_checkout_total_minor,
+            item.price_minor,
+        );
 
         let attempt_id = match self.store.try_admit_and_create_attempt(
             &item_key,
@@ -1011,13 +1762,13 @@ impl Orchestrator {
             mode.as_str(),
             item.price_minor,
             counts_as_checkout,
-            self.rules.max_hourly_checkouts(),
-            self.rules.min_seconds_between_attempts(),
+            limits.max_hourly_checkouts,
+            limits.min_seconds_between_attempts,
             needs_budget,
             &day_key,
             reserve_amt,
-            self.rules.max_daily_spend_minor(),
-            self.rules.max_daily_count(),
+            limits.max_daily_spend_minor,
+            limits.max_daily_count,
             now,
         ) {
             Ok(AdmitOutcome::Admitted { attempt_id }) => attempt_id,
@@ -1040,14 +1791,18 @@ impl Orchestrator {
                     outcome: format!("blocked:{reason}"),
                     ..Default::default()
                 });
-                return None;
+                return (None, true);
             }
-            Err(StoreError::DuplicateItem(_)) => return None,
+            Err(StoreError::DuplicateItem(_)) => return (None, true),
             Err(e) => {
                 tracing::error!(error = %e, "atomic admission transaction failed (fail-closed)");
-                return None;
+                return (None, false);
             }
         };
+
+        // Keep `attempt_id` protected from concurrent reconciliation across execution + finalization (R2-P2-09)
+        let _active_attempt_guard =
+            ActiveAttemptGuard::acquire(attempt_id.clone(), Arc::clone(&self.active_attempts));
 
         // 6. Execute via ExecutionEngine
         let req = ExecutionRequest {
@@ -1056,9 +1811,9 @@ impl Orchestrator {
             item_url: item.url.clone(),
             market: profile,
             expected_price_minor: item.price_minor,
-            max_checkout_total_minor: self.rules.max_checkout_total_minor(),
-            max_daily_spend_minor: self.rules.max_daily_spend_minor(),
-            max_daily_count: self.rules.max_daily_count(),
+            max_checkout_total_minor: limits.max_checkout_total_minor,
+            max_daily_spend_minor: limits.max_daily_spend_minor,
+            max_daily_count: limits.max_daily_count,
             day_key,
             mode,
             arm_epoch,
@@ -1068,7 +1823,8 @@ impl Orchestrator {
         let guard: Arc<dyn ExecutionGuard> = Arc::clone(self) as Arc<dyn ExecutionGuard>;
         let report = self.executor.execute(req, guard).await;
 
-        // 7. Reconcile state, budget, failure counters, and cooldown from report
+        // 7. Reconcile state, budget, failure counters, and cooldown from report atomically (P2-05)
+        let mut budget_action = FinalBudgetAction::None;
         let new_state = match report.outcome {
             ExecutionOutcome::OpenedTab => {
                 let _ = self.store.reset_consecutive_failures();
@@ -1078,16 +1834,6 @@ impl Orchestrator {
                 let _ = self.store.reset_consecutive_failures();
                 if let Some(ref tid) = report.target_id {
                     let held_now = Utc::now();
-                    let expires_at = if self.config.purchase.hold_ttl_seconds > 0 {
-                        Some(
-                            held_now
-                                + ChronoDuration::seconds(
-                                    self.config.purchase.hold_ttl_seconds as i64,
-                                ),
-                        )
-                    } else {
-                        None
-                    };
                     let held_tab = HeldCheckoutTab {
                         attempt_id: attempt_id.clone(),
                         target_id: tid.clone(),
@@ -1101,21 +1847,34 @@ impl Orchestrator {
                         currency: item.currency.clone(),
                         highlighted_words: decision.highlighted_words.clone(),
                         held_at: held_now,
-                        expires_at,
+                        expires_at: None,
                     };
-                    if let Some(guard) = hold_slot_guard {
-                        guard.commit(attempt_id.clone(), held_tab.clone());
-                    } else if let Ok(mut tracker) = self.held_tabs.lock() {
-                        tracker.tabs.insert(attempt_id.clone(), held_tab.clone());
-                    }
-                    self.emit("hold_opened", serde_json::json!(held_tab));
+                    let emitted_tab = if let Some(guard) = hold_slot_guard {
+                        guard.commit(attempt_id.clone(), held_tab, &self.limits)
+                    } else {
+                        let limits_guard = self.limits.read().unwrap_or_else(|e| e.into_inner());
+                        let live_ttl = limits_guard.hold_ttl_seconds;
+                        let mut tab_copy = held_tab;
+                        tab_copy.expires_at = if live_ttl > 0 {
+                            Some(held_now + ChronoDuration::seconds(live_ttl as i64))
+                        } else {
+                            None
+                        };
+                        let emitted = tab_copy.clone();
+                        if let Ok(mut tracker) = self.held_tabs.lock() {
+                            tracker.tabs.insert(attempt_id.clone(), tab_copy);
+                        }
+                        drop(limits_guard);
+                        emitted
+                    };
+                    self.emit("hold_opened", serde_json::json!(emitted_tab));
                 }
                 AttemptState::Held
             }
             ExecutionOutcome::SubmittedConfirmed => {
                 let _ = self.store.reset_consecutive_failures();
                 if let Some(total) = report.final_total_minor {
-                    let _ = self.store.commit_budget(&attempt_id, total);
+                    budget_action = FinalBudgetAction::Commit(total);
                 }
                 AttemptState::Succeeded
             }
@@ -1144,14 +1903,14 @@ impl Orchestrator {
             }
             ExecutionOutcome::NeedsUserAction => {
                 if needs_budget && !report.pay_claimed {
-                    let _ = self.store.release_budget(&attempt_id);
+                    budget_action = FinalBudgetAction::Release;
                 }
                 let _ = self.store.record_consecutive_failure();
                 AttemptState::NeedsUserAction
             }
             ExecutionOutcome::RefusedBeforeClick => {
                 if needs_budget && !report.pay_claimed {
-                    let _ = self.store.release_budget(&attempt_id);
+                    budget_action = FinalBudgetAction::Release;
                 }
                 if let Ok(fails) = self.store.record_consecutive_failure() {
                     if max_fail > 0 && fails >= max_fail {
@@ -1168,14 +1927,14 @@ impl Orchestrator {
                     AttemptState::UnknownReconcile
                 } else {
                     if needs_budget {
-                        let _ = self.store.release_budget(&attempt_id);
+                        budget_action = FinalBudgetAction::Release;
                     }
                     AttemptState::FailedBeforeSubmit
                 }
             }
             ExecutionOutcome::RateLimited => {
                 if needs_budget && !report.pay_claimed {
-                    let _ = self.store.release_budget(&attempt_id);
+                    budget_action = FinalBudgetAction::Release;
                 }
                 self.record_vinted_rate_limit(
                     report.retry_after_secs.unwrap_or(60),
@@ -1196,13 +1955,14 @@ impl Orchestrator {
             }
         };
 
-        let _ = self.store.transition_attempt(
+        let finalize_res = self.store.finalize_attempt_outcome(
             &attempt_id,
             new_state,
             report.reason.as_deref(),
             report.final_total_minor,
             report.order_id.as_deref(),
             Some(report.crossed_checkout),
+            budget_action,
         );
 
         let _ = self.store.record_latency_trace(&LatencyTrace {
@@ -1226,18 +1986,43 @@ impl Orchestrator {
             outcome: format!("{:?}", report.outcome),
         });
 
-        self.emit(
-            "attempt_completed",
-            serde_json::json!({
-                "attempt_id": attempt_id,
-                "item_id": item.item_id,
-                "outcome": report.outcome,
-                "reason": report.reason,
-                "final_total_minor": report.final_total_minor,
-            }),
-        );
+        match finalize_res {
+            Ok(()) => {
+                self.emit(
+                    "attempt_completed",
+                    serde_json::json!({
+                        "attempt_id": attempt_id,
+                        "item_id": item.item_id,
+                        "outcome": report.outcome,
+                        "reason": report.reason,
+                        "final_total_minor": report.final_total_minor,
+                    }),
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    attempt_id = %attempt_id,
+                    error = %e,
+                    "failed to persist final attempt outcome; disarming for reconciliation"
+                );
+                if report.pay_claimed {
+                    self.mark_keep_chrome_open();
+                }
+                self.disarm("persistence_failure_reconcile_required");
+                self.emit(
+                    "persistence_error",
+                    serde_json::json!({
+                        "attempt_id": attempt_id,
+                        "item_id": item.item_id,
+                        "outcome": report.outcome,
+                        "error": e.to_string(),
+                        "reconcile_required": true,
+                    }),
+                );
+            }
+        }
 
-        Some(report)
+        (Some(report), true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1295,35 +2080,46 @@ impl Orchestrator {
 
 #[async_trait]
 impl ExecutionGuard for Orchestrator {
-    fn stop_reason(&self, mode: ExecutionMode, expected_epoch: u64) -> Option<&'static str> {
+    fn control_stop_reason_fast(
+        &self,
+        mode: ExecutionMode,
+        expected_epoch: u64,
+    ) -> Option<&'static str> {
         if self.panic_stop.load(Ordering::Acquire) {
             return Some("panic_stop_active");
         }
         if self.arm_epoch.load(Ordering::Acquire) != expected_epoch {
             return Some("arm_epoch_changed");
         }
-        // Snapshot control state in a short block and DROP the lock BEFORE calling SQLite!
-        let ctrl_check = {
-            let Ok(ctrl) = self.control.lock() else {
-                return Some("control_lock_poisoned");
-            };
-            if !ctrl.armed {
-                Some("not_armed")
-            } else if let Some(until) = ctrl.armed_until {
-                if Utc::now() > until {
-                    Some("arm_window_expired")
-                } else if ctrl.mode != mode {
-                    Some("mode_changed")
-                } else if mode == ExecutionMode::TurboAutoPay && !ctrl.pay_phrase_confirmed {
-                    Some("pay_phrase_not_confirmed")
-                } else {
-                    None
-                }
-            } else {
-                Some("not_armed")
-            }
+        let Ok(ctrl) = self.control.lock() else {
+            return Some("control_lock_poisoned");
         };
-        if let Some(reason) = ctrl_check {
+        if ctrl.auth_error.is_some() {
+            return Some("feed_auth_or_account_error");
+        }
+        let now = Utc::now();
+        if ctrl.cooldown_until.is_some_and(|u| u > now) {
+            return Some("vinted_rate_limit_cooldown");
+        }
+        if !ctrl.armed {
+            Some("not_armed")
+        } else if let Some(until) = ctrl.armed_until {
+            if now > until {
+                Some("arm_window_expired")
+            } else if ctrl.mode != mode {
+                Some("mode_changed")
+            } else if mode == ExecutionMode::TurboAutoPay && !ctrl.pay_phrase_confirmed {
+                Some("pay_phrase_not_confirmed")
+            } else {
+                None
+            }
+        } else {
+            Some("not_armed")
+        }
+    }
+
+    fn stop_reason(&self, mode: ExecutionMode, expected_epoch: u64) -> Option<&'static str> {
+        if let Some(reason) = self.control_stop_reason_fast(mode, expected_epoch) {
             return Some(reason);
         }
         // Fail closed on store errors AND unsettled payments (never buy while 3DS/pending/unknown payment exists!)
@@ -1341,30 +2137,197 @@ impl ExecutionGuard for Orchestrator {
         }
     }
 
+    fn live_limits(&self) -> RuntimeLimits {
+        self.current_limits()
+    }
+
+    fn authorize_dispatch(
+        &self,
+        mode: ExecutionMode,
+        expected_epoch: u64,
+        attempt_id: &str,
+        expected_item_price_minor: i64,
+        final_total_minor: i64,
+        max_checkout_total_minor: i64,
+    ) -> Result<(), &'static str> {
+        // Lock order: control -> limits -> active_pay_claims (zero SQLite I/O on normal path;
+        // falls back to live daily-usage check ONLY if `limits_rev` changed post-CAS! R2-P1-01 / R2-P2-09)
+        let ctrl = self.control.lock().map_err(|_| "control_lock_poisoned")?;
+        let now = Utc::now();
+        if self.panic_stop.load(Ordering::Acquire) {
+            return Err("panic_stop_active");
+        }
+        if self.arm_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Err("arm_epoch_changed");
+        }
+        if ctrl.auth_error.is_some() {
+            return Err("feed_auth_or_account_error");
+        }
+        if ctrl.cooldown_until.is_some_and(|u| u > now) {
+            return Err("vinted_rate_limit_cooldown");
+        }
+        if !ctrl.armed || ctrl.armed_until.map(|u| now > u).unwrap_or(true) {
+            return Err("not_armed");
+        }
+        if ctrl.mode != mode {
+            return Err("mode_changed");
+        }
+        if mode == ExecutionMode::TurboAutoPay && !ctrl.pay_phrase_confirmed {
+            return Err("pay_phrase_not_confirmed");
+        }
+        let live = self.limits.read().unwrap_or_else(|e| e.into_inner());
+        if expected_item_price_minor > live.max_item_price_minor {
+            return Err("item_price_exceeds_limit");
+        }
+        if final_total_minor > max_checkout_total_minor.min(live.max_checkout_total_minor) {
+            return Err("checkout_total_exceeds_limit");
+        }
+        let claim = {
+            let claims = self
+                .active_pay_claims
+                .lock()
+                .map_err(|_| "active_claims_lock_poisoned")?;
+            claims
+                .get(attempt_id)
+                .cloned()
+                .ok_or("pay_claim_not_active")?
+        };
+        if claim.post_claim_daily_spend_minor > live.max_daily_spend_minor {
+            return Err("daily_spend_exceeds_limit");
+        }
+        if claim.post_claim_daily_count > live.max_daily_count {
+            return Err("daily_count_exceeds_limit");
+        }
+        // Unconditionally verify live SQLite daily totals right before irrevocable dispatch so
+        // concurrent held-tab reconciliation or budget mutations can NEVER bypass daily caps!
+        let _ = claim.limits_rev_at_claim;
+        let usage = self
+            .store
+            .get_daily_usage(&claim.day_key, &claim.currency)
+            .map_err(|_| "store_error_fail_closed")?;
+        if usage.total_spend_minor > live.max_daily_spend_minor
+            || usage.committed_spend_minor > live.max_daily_spend_minor
+        {
+            return Err("daily_spend_exceeds_limit");
+        }
+        if usage.total_count > live.max_daily_count
+            || usage.committed_count > live.max_daily_count
+        {
+            return Err("daily_count_exceeds_limit");
+        }
+        Ok(())
+    }
+
     fn claim_pay_click(
         &self,
+        mode: ExecutionMode,
+        expected_epoch: u64,
         attempt_id: &str,
-        day_key: &str,
         currency: &str,
+        expected_item_price_minor: i64,
         final_total_minor: i64,
+        max_checkout_total_minor: i64,
         max_daily_spend_minor: i64,
         max_daily_count: u32,
-    ) -> Result<PayClaimToken, String> {
-        self.store
+    ) -> Result<(PayClaimToken, PayDispatchGuard), String> {
+        // Lock order: control -> limits -> store -> active_pay_claims (deadlock-free; blocks
+        // disarm/panic/limit/429/auth/reconcile races cleanly!)
+        let ctrl = self
+            .control
+            .lock()
+            .map_err(|_| "control_lock_poisoned".to_string())?;
+        let now = Utc::now();
+        if self.panic_stop.load(Ordering::Acquire) {
+            return Err("panic_stop_active".to_string());
+        }
+        if self.arm_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Err("arm_epoch_changed".to_string());
+        }
+        if ctrl.auth_error.is_some() {
+            return Err("feed_auth_or_account_error".to_string());
+        }
+        if ctrl.cooldown_until.is_some_and(|u| u > now) {
+            return Err("vinted_rate_limit_cooldown".to_string());
+        }
+        if !ctrl.armed || ctrl.armed_until.map(|u| now > u).unwrap_or(true) {
+            return Err("not_armed".to_string());
+        }
+        if ctrl.mode != mode {
+            return Err("mode_changed".to_string());
+        }
+        if mode == ExecutionMode::TurboAutoPay && !ctrl.pay_phrase_confirmed {
+            return Err("pay_phrase_not_confirmed".to_string());
+        }
+
+        // Re-check live runtime limits right inside the claim critical section (P1-01)
+        let live_guard = self.limits.read().unwrap_or_else(|e| e.into_inner());
+        let claim_limits_rev = self.limits_rev.load(Ordering::Acquire);
+        if expected_item_price_minor > live_guard.max_item_price_minor {
+            return Err("item_price_exceeds_limit".to_string());
+        }
+        let eff_checkout_cap = max_checkout_total_minor.min(live_guard.max_checkout_total_minor);
+        if final_total_minor > eff_checkout_cap {
+            return Err("checkout_total_exceeds_limit".to_string());
+        }
+        let eff_daily_spend = max_daily_spend_minor.min(live_guard.max_daily_spend_minor);
+        let eff_daily_count = max_daily_count.min(live_guard.max_daily_count);
+        drop(live_guard);
+
+        // Store derives UTC accounting day AFTER acquiring BEGIN IMMEDIATE (P1-06)
+        let token = self
+            .store
             .claim_pay_click(
                 attempt_id,
-                day_key,
+                "",
                 currency,
                 final_total_minor,
-                max_daily_spend_minor,
-                max_daily_count,
+                eff_daily_spend,
+                eff_daily_count,
             )
             .map_err(|e| match e {
                 StoreError::AlreadyClaimed(r) => r,
                 StoreError::DailySpendCapExceeded { .. } => "daily_spend_exceeds_limit".to_string(),
                 StoreError::DailyCountCapExceeded { .. } => "daily_count_exceeds_limit".to_string(),
                 other => other.to_string(),
-            })
+            })?;
+
+        let active_claim = ActivePayClaim {
+            day_key: token.day_key.clone(),
+            currency: token.currency.clone(),
+            limits_rev_at_claim: claim_limits_rev,
+            post_claim_daily_spend_minor: token.post_claim_daily_spend_minor,
+            post_claim_daily_count: token.post_claim_daily_count,
+        };
+        if let Ok(mut claims) = self.active_pay_claims.lock() {
+            claims.insert(attempt_id.to_string(), active_claim);
+        }
+        self.in_flight_pay_dispatches.fetch_add(1, Ordering::AcqRel);
+        drop(ctrl);
+
+        let claims_ref = Arc::clone(&self.active_pay_claims);
+        let counter_ref = Arc::clone(&self.in_flight_pay_dispatches);
+        let aid_owned = attempt_id.to_string();
+        Ok((
+            token,
+            PayDispatchGuard::from_release(move || {
+                if let Ok(mut claims) = claims_ref.lock() {
+                    claims.remove(&aid_owned);
+                }
+                counter_ref.fetch_sub(1, Ordering::AcqRel);
+            }),
+        ))
+    }
+
+    fn record_pay_dispatch_intent(&self, attempt_id: &str) -> Result<(), String> {
+        self.store
+            .record_pay_dispatch_intent(attempt_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn record_pay_dispatched(&self, attempt_id: &str) {
+        if let Err(e) = self.store.record_pay_dispatched(attempt_id) {
+            tracing::warn!(attempt_id, error = %e, "failed to persist pay_dispatched_at timestamp");
+        }
     }
 
     async fn request_prompted_approval(

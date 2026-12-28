@@ -4,7 +4,7 @@
 //! On the hot path, ASCII inputs avoid Unicode normalization allocations entirely
 //! and reuse stack/local scratch buffers so matching runs in single-digit microseconds.
 
-use crate::config::{ExecutionMode, PurchaseConfig};
+use crate::config::{ExecutionMode, PurchaseConfig, RuntimeLimits};
 use crate::markets::MarketRegistry;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -579,10 +579,39 @@ impl CompiledEngine {
         None
     }
 
+    /// Pay gate evaluated against live runtime limits.
+    pub fn pay_gate_reason_for_limits(
+        &self,
+        mode: ExecutionMode,
+        limits: &RuntimeLimits,
+    ) -> Option<&'static str> {
+        if !matches!(mode, ExecutionMode::TurboAutoPay) {
+            return None;
+        }
+        if !self.enable_auto_submit {
+            return Some("pay_not_enabled");
+        }
+        if limits.max_item_price_minor <= 0
+            || limits.max_checkout_total_minor <= 0
+            || limits.max_daily_spend_minor <= 0
+            || limits.max_daily_count == 0
+        {
+            return Some("pay_limits_missing");
+        }
+        None
+    }
+
     /// Conservative reservation amount (checkout ceiling) because postage + buyer protection
     /// fee are unknown until the browser reaches `/checkout`.
     pub fn reservation_amount_minor(&self, item_price_minor: i64) -> i64 {
-        self.max_checkout_total_minor.max(item_price_minor)
+        Self::reservation_amount_minor_for_limits(self.max_checkout_total_minor, item_price_minor)
+    }
+
+    pub fn reservation_amount_minor_for_limits(
+        max_checkout_total_minor: i64,
+        item_price_minor: i64,
+    ) -> i64 {
+        max_checkout_total_minor.max(item_price_minor)
     }
 
     /// Final checkout ceiling & identity/price verification before Pay.
@@ -628,6 +657,25 @@ impl CompiledEngine {
         now: DateTime<Utc>,
         scratch: &mut MatchScratch,
     ) -> MatchDecision {
+        self.evaluate_with_limits(
+            item,
+            now,
+            scratch,
+            self.max_item_price_minor,
+            self.max_checkout_total_minor,
+        )
+    }
+
+    /// Hot-path rule evaluation honoring live runtime spend ceilings.
+    #[inline]
+    pub fn evaluate_with_limits(
+        &self,
+        item: &MatchInput<'_>,
+        now: DateTime<Utc>,
+        scratch: &mut MatchScratch,
+        max_item_price_minor: i64,
+        max_checkout_total_minor: i64,
+    ) -> MatchDecision {
         let mut reasons = Vec::new();
 
         // 1. Policy allowlists & freshness window
@@ -664,7 +712,7 @@ impl CompiledEngine {
             None => reasons.push(RuleReason::PriceUnreadable),
             Some(p) if p < 0 => reasons.push(RuleReason::PriceUnreadable),
             Some(price) => {
-                if price > self.max_item_price_minor {
+                if price > max_item_price_minor {
                     reasons.push(RuleReason::ItemPriceExceedsLimit);
                 }
                 if let Some(max_p) = rule.max_price_minor {
@@ -696,7 +744,7 @@ impl CompiledEngine {
             .is_some_and(|(cap, est)| est > cap);
         let est_over_ceiling = item
             .estimated_total_minor
-            .is_some_and(|est| est > self.max_checkout_total_minor);
+            .is_some_and(|est| est > max_checkout_total_minor);
         if est_over_rule || est_over_ceiling {
             reasons.push(RuleReason::EstimatedTotalExceedsLimit);
         }

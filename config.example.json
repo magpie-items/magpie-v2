@@ -68,7 +68,7 @@
     "profiles": {
       "uk-main": {
         "user_data_dir": "./.magpie-v2-profile-uk",
-        "debug_port": 9222,
+        "debug_port": 9223,
         "markets": ["UK"]
       }
     },
@@ -77,7 +77,11 @@
   "ui": {
     "bind_host": "127.0.0.1",
     "port": 43121,
-    "three_ds_audio_chime": true
+    "three_ds_audio_chime": true,
+    "token_file": null,
+    "mcp_token_file": null,
+    "mcp_enabled": true,
+    "mcp_allow_turbo_arm": false
   },
   "storage": {
     "db_path": "./magpie-v2.sqlite3"
