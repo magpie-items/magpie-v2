@@ -1,0 +1,85 @@
+{
+  "feed": {
+    "base_url": "https://vinotify.me",
+    "bearer_token": "REPLACE_WITH_OR_USE_MAGPIE_FEED_TOKEN_ENV",
+    "sse_path": "/api/v1/integrations/events/stream",
+    "batch_path": "/api/v1/integrations/events/batch",
+    "discovery_path": "/api/v1/integrations/discovery/v2",
+    "reselling_import_path": "/api/v1/integrations/reselling/orders/import",
+    "enable_reselling_export": false,
+    "long_poll_seconds": 25,
+    "discovery_refresh_seconds": 60,
+    "search_allowlist": [],
+    "webhook_rx": {
+      "enabled": false,
+      "bind_host": "127.0.0.1",
+      "port": 43122,
+      "shared_secret": ""
+    }
+  },
+  "purchase": {
+    "markets": ["UK"],
+    "mode": "fast_hold",
+    "max_item_price_minor": 5000,
+    "max_checkout_total_minor": 6500,
+    "max_daily_spend_minor": 20000,
+    "max_daily_count": 5,
+    "max_hourly_checkouts": 20,
+    "min_seconds_between_attempts": 10,
+    "max_consecutive_failures": 5,
+    "max_event_age_ms": 120000,
+    "arm_duration_seconds": 1800,
+    "max_active_holds": 6,
+    "hold_ttl_seconds": 300,
+    "hide_reposts_window_seconds": 600,
+    "enable_auto_submit": false,
+    "enable_direct_session": false,
+    "rules": {
+      "defaults": {
+        "brands": ["Arc'teryx", "Patagonia"],
+        "sizes": ["M", "L"],
+        "conditions": ["New with tags", "New without tags", "Very good"],
+        "title_include_any": ["jacket", "fleece"],
+        "title_exclude_all": ["fake", "replica", "damaged", "ripped"],
+        "min_price_minor": 500,
+        "max_price_minor": 4500,
+        "currency": "GBP",
+        "hide_new_sellers": false,
+        "min_seller_reviews": null,
+        "min_seller_rating": null,
+        "require_seller_info": false,
+        "blocked_sellers": [],
+        "max_estimated_total_minor": 6500,
+        "estimated_shipping_minor": 299,
+        "highlight_words": ["gore-tex", "vintage"]
+      },
+      "searches": {}
+    },
+    "market_labels": {}
+  },
+  "browser": {
+    "chrome_path": null,
+    "user_data_dir": "./.magpie-v2-chrome-profile",
+    "debug_port": 9222,
+    "warm_pool_size": 3,
+    "block_heavy_media": true,
+    "nav_timeout_ms": 8000,
+    "active_profile": null,
+    "profiles": {
+      "uk-main": {
+        "user_data_dir": "./.magpie-v2-profile-uk",
+        "debug_port": 9222,
+        "markets": ["UK"]
+      }
+    },
+    "three_ds_action": "focus_tab"
+  },
+  "ui": {
+    "bind_host": "127.0.0.1",
+    "port": 43121,
+    "three_ds_audio_chime": true
+  },
+  "storage": {
+    "db_path": "./magpie-v2.sqlite3"
+  }
+}

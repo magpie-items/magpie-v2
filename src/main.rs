@@ -1,0 +1,524 @@
+//! Magpie v2 CLI entrypoint.
+//!
+//! Hardened startup & runtime lifecycle:
+//! - Startup crash recovery (`store.recover_incomplete_pay_claims()` -> `unknown_reconcile`).
+//! - Dedicated `ctrl_c()` panic watcher spawned BEFORE the main loop so Ctrl+C during an
+//!   in-flight checkout immediately sets the `AtomicBool` panic stop & triggers shutdown.
+//! - CDP disconnect monitor immediately disarms and cleanly shuts down if Chrome drops.
+//! - Zero-DB `orch.current_mode_and_epoch()` passed into `handle_feed_message_with_mode`
+//!   preventing `FastHold -> TurboAutoPay` concurrency races.
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use magpie_v2::benchmark::{print_benchmark_table, run_synthetic_benchmark};
+use magpie_v2::cdp::blocker::spawn_rate_limit_monitor;
+use magpie_v2::cdp::client::{CdpClient, ChromeProcess};
+use magpie_v2::cdp::direct_session::{run_doctor_capture, DirectSessionEngine};
+use magpie_v2::cdp::executor::{run_doctor, CdpExecutionEngine};
+use magpie_v2::cdp::probes::probe_fingerprint;
+use magpie_v2::cdp::tab_pool::WarmTabPool;
+use magpie_v2::cdp::ExecutionEngine;
+use magpie_v2::config::{AppConfig, ExecutionMode};
+use magpie_v2::engine::Orchestrator;
+use magpie_v2::feed::batch::DiscoveryClient;
+use magpie_v2::feed::webhook_rx::{webhook_router, WebhookRxState};
+use magpie_v2::feed::{run_feed_with_sync, FeedMessage};
+use magpie_v2::markets::{extract_listing_id, TOOL_VERSION};
+use magpie_v2::rules::CompiledEngine;
+use magpie_v2::store::Store;
+use magpie_v2::ui::ui_router_with_port;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "magpie-v2",
+    version = TOOL_VERSION,
+    about = "Ultra-low-latency Rust Vinted sniper & purchasing companion"
+)]
+struct Cli {
+    /// Path to owner-only (0600) JSON configuration file.
+    #[arg(long, default_value = "config.json")]
+    config: PathBuf,
+
+    /// Select a named local Chrome profile defined in `browser.profiles`.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+
+    /// Override loopback Chrome DevTools port (`127.0.0.1:<PORT>`, >= 1024).
+    #[arg(long, value_name = "PORT")]
+    cdp_port: Option<u16>,
+
+    /// Override local Chrome `user-data-dir` path for this run.
+    #[arg(long, value_name = "DIR")]
+    user_data_dir: Option<PathBuf>,
+
+    /// Validate config permissions, hard limits, profiles, markets, and rules, then exit.
+    #[arg(long)]
+    check_config: bool,
+
+    /// Launch visible Chrome on a market origin so you can sign in to Vinted manually.
+    #[arg(long, value_name = "MARKET", num_args = 0..=1, default_missing_value = "")]
+    login: Option<String>,
+
+    /// Run forced-practice live `doctor` check on a Vinted item URL (never clicks Pay).
+    #[arg(long, value_name = "ITEM_URL")]
+    doctor: Option<String>,
+
+    /// Close Chrome immediately after `--doctor` completes (default keeps Chrome open until Enter).
+    #[arg(long)]
+    close: bool,
+
+    /// Capture same-origin checkout API endpoints over CDP for a market (no cookies/secrets).
+    #[arg(long, value_name = "MARKET")]
+    doctor_capture: Option<String>,
+
+    /// Duration in seconds for `--doctor-capture` recording window.
+    #[arg(long, default_value_t = 30)]
+    capture_seconds: u64,
+
+    /// Run the built-in local synthetic latency benchmark (mock SSE + mock CDP).
+    #[arg(long)]
+    benchmark: bool,
+
+    /// Number of events per mode in `--benchmark` (capped at 20 for TurboAutoPay daily count ceiling).
+    #[arg(long, default_value_t = 20)]
+    iterations: usize,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("magpie_v2=info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    if cli.benchmark {
+        let fast_hold = run_synthetic_benchmark(ExecutionMode::FastHold, cli.iterations).await?;
+        print_benchmark_table(&fast_hold);
+
+        let pay_iters = cli.iterations.min(20);
+        let turbo_pay = run_synthetic_benchmark(ExecutionMode::TurboAutoPay, pay_iters).await?;
+        print_benchmark_table(&turbo_pay);
+        return Ok(());
+    }
+
+    let mut config = AppConfig::load_from_path(&cli.config)
+        .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
+    let active_profile = config
+        .apply_profile_overrides(
+            cli.profile.as_deref(),
+            cli.cdp_port,
+            cli.user_data_dir.clone(),
+        )
+        .context("failed to apply local browser profile / CDP overrides")?;
+    let registry = config.build_market_registry()?;
+    let compiled_rules =
+        CompiledEngine::compile(&config.purchase, &config.feed.search_allowlist, &registry)?;
+
+    if cli.check_config {
+        println!(
+            "OK: magpie-v2 v{} config valid (probe_fingerprint={})",
+            TOOL_VERSION,
+            probe_fingerprint()
+        );
+        println!("  profile      : {} (127.0.0.1:{}, dir={})", active_profile, config.browser.debug_port, config.browser.user_data_dir.display());
+        println!("  markets      : {}", registry.codes().join(", "));
+        println!("  mode         : {}", config.purchase.mode.as_str());
+        println!(
+            "  caps (minor) : item={}, checkout={}, daily={} (max {} orders, {}/hr)",
+            config.purchase.max_item_price_minor,
+            config.purchase.max_checkout_total_minor,
+            config.purchase.max_daily_spend_minor,
+            config.purchase.max_daily_count,
+            config.purchase.max_hourly_checkouts
+        );
+        println!(
+            "  3ds ux       : {:?}, audio_chime={}",
+            config.browser.three_ds_action, config.ui.three_ds_audio_chime
+        );
+        println!(
+            "  reselling    : export_enabled={} ({})",
+            config.feed.enable_reselling_export, config.feed.reselling_import_path
+        );
+        println!("  ui bind      : http://{}:{}", config.ui.bind_host, config.ui.port);
+        return Ok(());
+    }
+
+    if let Some(market_arg) = cli.login {
+        let profile = if market_arg.trim().is_empty() {
+            registry
+                .profiles()
+                .first()
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("no markets configured"))?
+        } else {
+            registry
+                .profile(&market_arg)
+                .ok_or_else(|| anyhow::anyhow!("market {market_arg} is not bound in config"))?
+        };
+        let chrome = ChromeProcess::connect_or_launch(&config.browser).await?;
+        let cdp = CdpClient::connect(&chrome.ws_url).await?;
+        let tid = cdp
+            .create_target(&format!("{}/", profile.origin), false)
+            .await?;
+        let _ = cdp.activate_target(&tid).await;
+        println!(
+            "Opened {} in visible local Chrome (profile='{}', dir={}).",
+            profile.origin,
+            active_profile,
+            config.browser.user_data_dir.display()
+        );
+        println!("Sign in to Vinted and verify your delivery address and card in Chrome.");
+        print!("Press Enter here when finished to close Chrome cleanly (or Ctrl+C to leave Chrome open): ");
+        let _ = std::io::stdout().flush();
+        let enter_task = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        });
+        tokio::select! {
+            _ = enter_task => {}
+            _ = tokio::signal::ctrl_c() => {
+                chrome.set_keep_open(true);
+                println!("\nLeaving Chrome open.");
+            }
+        }
+        return Ok(());
+    }
+
+    let store = Store::open(&config.storage.db_path)?;
+
+    // Startup crash recovery: move any leftover `pay_claimed` rows to `unknown_reconcile`
+    let recovered = store.recover_incomplete_pay_claims()?;
+    if recovered > 0 {
+        tracing::warn!(
+            recovered,
+            "recovered incomplete pay_claimed rows to unknown_reconcile on startup"
+        );
+    }
+
+    if let Some(item_url) = cli.doctor {
+        let unsettled = store.count_unsettled_payments()?;
+        if unsettled > 0 {
+            bail!(
+                "refusing --doctor while {unsettled} unsettled payment(s) need reconciliation in the Control UI"
+            );
+        }
+        let profile = registry.profile_for_url(&item_url).ok_or_else(|| {
+            anyhow::anyhow!(
+                "URL does not match any bound market origin ({})",
+                registry.origins().join(", ")
+            )
+        })?;
+        let item_id = extract_listing_id(&item_url)
+            .ok_or_else(|| anyhow::anyhow!("URL must be a direct Vinted /items/<id> link"))?;
+
+        let chrome = ChromeProcess::connect_or_launch(&config.browser).await?;
+        let cdp = CdpClient::connect(&chrome.ws_url).await?;
+        let report = run_doctor(
+            &cdp,
+            profile,
+            &item_url,
+            &item_id,
+            config.browser.nav_timeout_ms,
+        )
+        .await;
+
+        println!("=== Doctor Report [market={}, profile={}] ===", report.market, active_profile);
+        for step in &report.steps {
+            println!(
+                "  [{}] ({}) {}: {}",
+                if step.ok { "OK" } else { "FAIL" },
+                step.scope,
+                step.id,
+                step.detail
+            );
+        }
+        if !report.facts.is_empty() {
+            println!("--- Observed Checkout Facts (digits masked) ---");
+            for (k, v) in &report.facts {
+                println!("  {k:<22}: {v}");
+            }
+        }
+        if let Some(pass) = &report.pass {
+            store.record_doctor_pass(pass)?;
+            println!(
+                "Saved doctor proof: hold_passed={}, pay_passed={}, labels_hash={}, probe={}",
+                pass.hold_passed, pass.pay_passed, pass.labels_hash, pass.probe_fingerprint
+            );
+        }
+        if !cli.close {
+            print!("Inspect Chrome, then press Enter to close Chrome (or Ctrl+C to leave it open): ");
+            let _ = std::io::stdout().flush();
+            let enter_task = tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            });
+            tokio::select! {
+                _ = enter_task => {}
+                _ = tokio::signal::ctrl_c() => {
+                    chrome.set_keep_open(true);
+                    println!("\nLeaving Chrome open.");
+                }
+            }
+        }
+        if !report.hold_passed {
+            bail!("doctor hold checks failed");
+        }
+        return Ok(());
+    }
+
+    if let Some(market_code) = cli.doctor_capture {
+        let profile = registry
+            .profile(&market_code)
+            .ok_or_else(|| anyhow::anyhow!("market {market_code} is not bound in config"))?;
+        let _chrome = ChromeProcess::connect_or_launch(&config.browser).await?;
+        let cdp = CdpClient::connect(&_chrome.ws_url).await?;
+        let tid = cdp
+            .create_target(&format!("{}/", profile.origin), false)
+            .await?;
+        let sid = cdp.attach_to_target(&tid).await?;
+        let _ = cdp
+            .send_command("Network.enable", serde_json::json!({}), Some(&sid))
+            .await;
+        println!(
+            "Recording same-origin Vinted API calls on {} for {}s. Walk a listing -> checkout in Chrome (do NOT click Pay)...",
+            profile.origin, cli.capture_seconds
+        );
+        let captured = run_doctor_capture(&cdp, profile, cli.capture_seconds).await;
+        println!("{}", serde_json::to_string_pretty(&captured)?);
+        return Ok(());
+    }
+
+    // Normal runtime startup
+    let discovery_client = DiscoveryClient::new(
+        &config.feed.base_url,
+        &config.feed.bearer_token,
+        &config.feed.discovery_path,
+    )?;
+    let discovered = discovery_client
+        .discover(&config.feed.search_allowlist)
+        .await
+        .context("Vinotify /discovery/v2 failed")?;
+    store
+        .verify_or_bind_account_fingerprint(&discovered.account_fingerprint)
+        .context("account fingerprint verification failed (fail-closed)")?;
+
+    let search_ids = discovered.search_ids();
+    tracing::info!(
+        searches = search_ids.len(),
+        markets = ?registry.codes(),
+        "account discovery verified and bound"
+    );
+
+    let chrome = ChromeProcess::connect_or_launch(&config.browser).await?;
+    if store.count_unsettled_payments().unwrap_or(0) > 0 {
+        chrome.set_keep_open(true);
+        tracing::warn!("unsettled payments present on startup; buying locked until reconciled");
+    }
+    let cdp = CdpClient::connect(&chrome.ws_url).await?;
+    let mut cdp_disconnect_rx = cdp.subscribe_disconnect();
+
+    let tab_pool = WarmTabPool::new(
+        cdp.clone(),
+        &registry,
+        config.browser.warm_pool_size,
+        config.browser.block_heavy_media,
+    );
+    tab_pool.warm_all().await;
+
+    let executor: Arc<dyn ExecutionEngine> = if config.purchase.enable_direct_session {
+        Arc::new(DirectSessionEngine::new(
+            cdp.clone(),
+            tab_pool.clone(),
+            store.clone(),
+        ))
+    } else {
+        Arc::new(
+            CdpExecutionEngine::new(cdp.clone(), tab_pool.clone())
+                .with_three_ds_action(config.browser.three_ds_action),
+        )
+    };
+
+    let orch = Orchestrator::new(
+        config.clone(),
+        registry,
+        compiled_rules,
+        store.clone(),
+        executor,
+    );
+    orch.bind_keep_chrome_open(chrome.keep_open_handle());
+    orch.set_synced_searches(search_ids.len(), chrono::Utc::now());
+
+    // Prune closed FastHold tabs immediately if the operator closes a Chrome checkout tab manually
+    let orch_tab_watch = Arc::clone(&orch);
+    let mut tab_events = cdp.subscribe_events();
+    tokio::spawn(async move {
+        loop {
+            match tab_events.recv().await {
+                Ok(ev) if ev.method == "Target.targetDestroyed" => {
+                    if let Some(tid) = ev.params.get("targetId").and_then(|v| v.as_str()) {
+                        orch_tab_watch.evict_held_target(tid);
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let orch_rl = Arc::clone(&orch);
+    let _rl_monitor = spawn_rate_limit_monitor(
+        cdp.clone(),
+        Arc::new(move |hit| {
+            let reason = if hit.envoy_rate_limited {
+                "x-envoy-ratelimited"
+            } else {
+                "vinted_http_429"
+            };
+            orch_rl.record_vinted_rate_limit(hit.retry_after_secs, reason);
+        }),
+    );
+
+    let (feed_tx, mut feed_rx) = tokio::sync::mpsc::channel::<FeedMessage>(512);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // Periodically reap expired FastHold auto-reserve tabs when hold_ttl_seconds > 0
+    if config.purchase.hold_ttl_seconds > 0 {
+        let orch_reap = Arc::clone(&orch);
+        let mut shut_reap = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let reaped = orch_reap.reap_expired_holds().await;
+                        if reaped > 0 {
+                            tracing::info!(reaped, "auto-released expired FastHold checkout tab(s)");
+                        }
+                    }
+                    _ = shut_reap.changed() => {
+                        if *shut_reap.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // P0 DEDICATED CTRL+C WATCHER: runs concurrently even while a Pay attempt is in flight!
+    let orch_ctrlc = Arc::clone(&orch);
+    let shut_ctrlc = shutdown_tx.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tracing::warn!("Ctrl+C received — triggering immediate Panic stop and shutdown");
+            orch_ctrlc.trigger_panic("ctrl_c");
+            let _ = shut_ctrlc.send(true);
+        }
+    });
+
+    if config.feed.webhook_rx.enabled {
+        let wh_addr = format!(
+            "{}:{}",
+            config.feed.webhook_rx.bind_host, config.feed.webhook_rx.port
+        );
+        let wh_state =
+            WebhookRxState::new(config.feed.webhook_rx.shared_secret.clone(), feed_tx.clone());
+        let wh_listener = TcpListener::bind(&wh_addr).await?;
+        tracing::info!(addr = %wh_addr, "local Direct-to-Webhook receiver listening");
+        tokio::spawn(async move {
+            let _ = axum::serve(wh_listener, webhook_router(wh_state)).await;
+        });
+    }
+
+    let ui_addr = format!("{}:{}", config.ui.bind_host, config.ui.port);
+    let ui_listener = TcpListener::bind(&ui_addr).await?;
+    let (ui_app, _ui_token) = ui_router_with_port(Arc::clone(&orch), Some(config.ui.port));
+    tracing::info!(url = %format!("http://{ui_addr}"), "Control UI listening (per-process token enforced)");
+    tokio::spawn(async move {
+        let _ = axum::serve(ui_listener, ui_app).await;
+    });
+
+    // P1 #6: Keep a feed_tx handle alive so if the feed task exits on 401/403, the main loop,
+    // Control UI, and Chrome STAY OPEN (preserving held checkouts & open bank 3DS pages!).
+    let _feed_tx_keepalive = feed_tx.clone();
+
+    let initial_cursors = store.get_cursors().unwrap_or_default();
+    let feed_cfg = config.feed.clone();
+    tokio::spawn(run_feed_with_sync(
+        feed_cfg.base_url,
+        feed_cfg.bearer_token,
+        feed_cfg.sse_path,
+        feed_cfg.batch_path,
+        feed_cfg.discovery_path,
+        feed_cfg.search_allowlist,
+        discovered.account_fingerprint,
+        search_ids,
+        initial_cursors,
+        feed_cfg.long_poll_seconds,
+        feed_cfg.discovery_refresh_seconds,
+        feed_tx,
+        shutdown_rx.clone(),
+    ));
+
+    let multi_tab_sem = Arc::new(tokio::sync::Semaphore::new(
+        config.browser.warm_pool_size.max(1),
+    ));
+
+    let mut feed_channel_open = true;
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    tracing::info!("shutdown signal received; exiting");
+                    break;
+                }
+            }
+            _ = cdp_disconnect_rx.changed() => {
+                if *cdp_disconnect_rx.borrow() {
+                    tracing::error!("CDP WebSocket disconnected; disarming and shutting down");
+                    orch.disarm("cdp_disconnected");
+                    let _ = shutdown_tx.send(true);
+                    break;
+                }
+            }
+            maybe_msg = feed_rx.recv(), if feed_channel_open => {
+                match maybe_msg {
+                    Some(msg @ FeedMessage::Event(_)) => {
+                        // Zero-DB snapshot of (mode, arm_epoch) pinned into the execution task
+                        let (mode, epoch) = orch.current_mode_and_epoch();
+                        if matches!(mode, ExecutionMode::OpenInstant | ExecutionMode::FastHold) {
+                            let orch_c = Arc::clone(&orch);
+                            let sem_c = Arc::clone(&multi_tab_sem);
+                            tokio::spawn(async move {
+                                let _permit = sem_c.acquire_owned().await;
+                                orch_c
+                                    .handle_feed_message_with_mode(msg, Some((mode, epoch)))
+                                    .await;
+                            });
+                        } else {
+                            orch.handle_feed_message_with_mode(msg, Some((mode, epoch)))
+                                .await;
+                        }
+                    }
+                    Some(msg) => orch.handle_feed_message(msg).await,
+                    None => {
+                        // Never exit or close Chrome if feed stream closes — wait for explicit shutdown/Ctrl+C!
+                        tracing::warn!("feed channel closed; keeping Control UI and Chrome open until manual shutdown");
+                        feed_channel_open = false;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

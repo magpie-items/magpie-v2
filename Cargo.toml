@@ -1,0 +1,50 @@
+[package]
+name = "magpie-v2"
+version = "2.0.0"
+edition = "2021"
+description = "Ultra-low-latency Rust Vinted sniper and purchasing companion with raw CDP execution and fail-closed financial invariants"
+license = "MIT"
+repository = "https://github.com/magpie-items/magpie-v2"
+homepage = "https://github.com/magpie-items/magpie-v2#readme"
+readme = "README.md"
+keywords = ["vinted", "companion", "cdp", "sse", "rust"]
+
+[lib]
+name = "magpie_v2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "magpie-v2"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["tokio", "http1", "json"] }
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
+panic = "abort"

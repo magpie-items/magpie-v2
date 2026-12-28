@@ -1,0 +1,8 @@
+/target/
+config.local.json
+data/
+profile/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
