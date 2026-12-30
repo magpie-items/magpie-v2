@@ -441,10 +441,28 @@ impl Drop for ChromeProcess {
     }
 }
 
-fn detect_chrome_binary(configured: Option<&str>) -> Option<String> {
+pub fn detect_chrome_binary(configured: Option<&str>) -> Option<String> {
     if let Some(path) = configured {
         if Path::new(path).exists() {
             return Some(path.to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut win_candidates: Vec<String> = Vec::new();
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                win_candidates.push(format!(r"{base}\Google\Chrome\Application\chrome.exe"));
+                win_candidates.push(format!(r"{base}\Microsoft\Edge\Application\msedge.exe"));
+                win_candidates.push(format!(
+                    r"{base}\BraveSoftware\Brave-Browser\Application\brave.exe"
+                ));
+            }
+        }
+        for c in win_candidates {
+            if Path::new(&c).exists() {
+                return Some(c);
+            }
         }
     }
     let candidates = [

@@ -29,9 +29,13 @@ use magpie_v2::feed::{run_feed_with_sync_and_fatal, FeedMessage};
 use magpie_v2::markets::{extract_listing_id, TOOL_VERSION};
 use magpie_v2::mcp::run_mcp_stdio_bridge;
 use magpie_v2::rules::CompiledEngine;
+use magpie_v2::setup::{
+    open_path_in_browser, render_mcp_client_config, resolve_absolute_path, run_interactive_setup,
+    write_ephemeral_ui_launcher, EphemeralLauncherGuard, McpClientKind,
+};
 use magpie_v2::store::Store;
-use magpie_v2::ui::ui_router_with_tokens;
-use std::io::Write;
+use magpie_v2::ui::ui_router_with_launch;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -58,6 +62,24 @@ struct Cli {
     /// Override local Chrome `user-data-dir` path for this run.
     #[arg(long, value_name = "DIR")]
     user_data_dir: Option<PathBuf>,
+
+    /// Run the guided first-run setup wizard to create an owner-only (0600) `config.json`,
+    /// test your Vinotify token, and optionally sign in to Vinted and run `--doctor`.
+    #[arg(long)]
+    setup: bool,
+
+    /// Automatically open the unlocked Control UI in your browser on startup (uses a single-use
+    /// 60-second launch code via an ephemeral 0600 redirect file; zero tokens on command lines).
+    #[arg(long)]
+    open: bool,
+
+    /// Print ready-to-paste MCP client configuration (Claude, Cursor, Codex, or generic) and exit.
+    #[arg(long)]
+    print_mcp_config: bool,
+
+    /// Target client format for `--print-mcp-config` (`generic`, `claude`, `cursor`, `codex`).
+    #[arg(long, value_enum, default_value_t = McpClientKind::Generic)]
+    mcp_client: McpClientKind,
 
     /// Validate config permissions, hard limits, profiles, markets, and rules, then exit.
     #[arg(long)]
@@ -132,6 +154,22 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    if cli.print_mcp_config {
+        let exe_path = std::env::current_exe()
+            .map(|p| resolve_absolute_path(&p))
+            .unwrap_or_else(|_| PathBuf::from("magpie-v2"));
+        let cfg_path = resolve_absolute_path(&cli.config);
+        println!(
+            "{}",
+            render_mcp_client_config(cli.mcp_client, &exe_path, &cfg_path)
+        );
+        return Ok(());
+    }
+
+    if cli.setup {
+        return run_interactive_setup(&cli.config, cli.cdp_port, cli.user_data_dir.clone()).await;
+    }
+
     if cli.mcp_stdio {
         let env_token = resolve_env_mcp_token().context("invalid MAGPIE_MCP_TOKEN")?;
         let (mcp_url, token) = if let (Some(url), Some(tok)) = (cli.mcp_url.clone(), env_token.clone()) {
@@ -177,6 +215,32 @@ async fn main() -> Result<()> {
         let turbo_pay = run_synthetic_benchmark(ExecutionMode::TurboAutoPay, pay_iters).await?;
         print_benchmark_table(&turbo_pay);
         return Ok(());
+    }
+
+    if !cli.config.exists() {
+        if std::io::stdin().is_terminal() && !cli.check_config {
+            print!(
+                "Config file {} not found. Run guided setup now? [Y/n]: ",
+                cli.config.display()
+            );
+            let _ = std::io::stdout().flush();
+            let mut ans = String::new();
+            if std::io::stdin().read_line(&mut ans).is_ok() {
+                let low = ans.trim().to_ascii_lowercase();
+                if low.is_empty() || low == "y" || low == "yes" {
+                    return run_interactive_setup(
+                        &cli.config,
+                        cli.cdp_port,
+                        cli.user_data_dir.clone(),
+                    )
+                    .await;
+                }
+            }
+        }
+        bail!(
+            "config file {} not found; run 'magpie-v2 --setup' to create it",
+            cli.config.display()
+        );
     }
 
     let mut config = AppConfig::load_from_path(&cli.config)
@@ -538,7 +602,7 @@ async fn main() -> Result<()> {
     let env_mcp_token = resolve_env_mcp_token().context("invalid MAGPIE_MCP_TOKEN")?;
     let ui_addr = format!("{}:{}", config.ui.bind_host, config.ui.port);
     let ui_listener = TcpListener::bind(&ui_addr).await?;
-    let (ui_app, ui_token, mcp_token) = ui_router_with_tokens(
+    let (ui_app, ui_token, mcp_token, ui_launch) = ui_router_with_launch(
         Arc::clone(&orch),
         Some(config.ui.port),
         env_ui_token,
@@ -566,8 +630,16 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let ui_url = {
+        let host = if config.ui.bind_host.contains(':') && !config.ui.bind_host.starts_with('[') {
+            format!("[{}]", config.ui.bind_host)
+        } else {
+            config.ui.bind_host.clone()
+        };
+        format!("http://{host}:{}", config.ui.port)
+    };
     tracing::info!(
-        url = %format!("http://{ui_addr}"),
+        url = %ui_url,
         mcp_enabled = config.ui.mcp_enabled,
         ui_token_file = %ui_token_path.display(),
         mcp_token_file = %mcp_token_path.display(),
@@ -576,6 +648,59 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         let _ = axum::serve(ui_listener, ui_app).await;
     });
+
+    // Optional 1-click browser launch (`--open`): writes an ephemeral 0600 redirect file carrying
+    // ONLY a single-use 60s launch code (never puts `ui_token` in argv or GET / HTML) and removes
+    // the file after 15s or on daemon exit.
+    struct ClearLauncherOnDrop(Arc<std::sync::Mutex<Option<EphemeralLauncherGuard>>>);
+    impl Drop for ClearLauncherOnDrop {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = self.0.lock() {
+                let _ = slot.take();
+            }
+        }
+    }
+    let launcher_slot: Arc<std::sync::Mutex<Option<EphemeralLauncherGuard>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let _launcher_drop_guard = ClearLauncherOnDrop(Arc::clone(&launcher_slot));
+    if cli.open {
+        let launch_code = ui_launch.mint_launch_code(60);
+        let launcher_dir = config
+            .storage
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        match write_ephemeral_ui_launcher(launcher_dir, &ui_url, &launch_code) {
+            Ok(guard) => {
+                let launch_path = guard.path().to_path_buf();
+                if let Ok(mut slot) = launcher_slot.lock() {
+                    *slot = Some(guard);
+                }
+                if let Err(e) = open_path_in_browser(&launch_path) {
+                    tracing::warn!(error = %e, "could not open browser automatically");
+                    println!("Could not open browser automatically ({e}). Open {ui_url} manually.");
+                } else {
+                    println!("Opened Control UI in your browser ({ui_url}).");
+                }
+                let slot_c = Arc::clone(&launcher_slot);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    if let Ok(mut slot) = slot_c.lock() {
+                        let _ = slot.take();
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to create ephemeral UI launcher file");
+            }
+        }
+    } else {
+        println!("Magpie v2 running — Control UI: {ui_url}");
+        println!("  Unlock token file : {}", ui_token_path.display());
+        println!("  Tip: run with --open next time to open the Control UI unlocked in one step.");
+    }
+    println!("  Press Ctrl+C at any time for immediate Panic stop.");
 
     // Direct synchronous fatal-error callback so AuthFailed / AccountFingerprintMismatch
     // immediately disarms even when `feed_tx` is completely full during PromptedPay waits (R2-P1-02).

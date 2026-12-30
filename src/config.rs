@@ -871,18 +871,48 @@ pub fn resolve_mcp_token_path(cfg: &AppConfig) -> PathBuf {
     dir.join(".magpie-v2-mcp.token")
 }
 
-/// Atomically write a config JSON file with `0600` permissions on Unix.
+/// Atomically write a config JSON file with `0600` permissions on Unix (refusing symlinks/dirs).
 pub fn write_secure_config(path: &Path, cfg: &AppConfig) -> Result<(), ConfigError> {
     cfg.validate()?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::Validation(format!(
+                "refusing to write config through symlink {}",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(ConfigError::Validation(format!(
+                "config path {} is not a regular file",
+                path.display()
+            )));
+        }
+    }
+    let raw_parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent: PathBuf = raw_parent.components().collect();
+    if let Ok(meta) = fs::symlink_metadata(&parent) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(ConfigError::Validation(format!(
+                "refusing to write config inside symlink or non-directory {}",
+                raw_parent.display()
+            )));
+        }
+    }
+    fs::create_dir_all(&parent).map_err(|source| ConfigError::Io {
+        path: parent.display().to_string(),
+        source,
+    })?;
     let content = serde_json::to_string_pretty(cfg)?;
-    let tmp_path = path.with_extension("json.tmp");
+    let tmp_path = parent.join(format!(".magpie-config-{}.tmp", uuid::Uuid::new_v4()));
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&tmp_path)
@@ -890,24 +920,40 @@ pub fn write_secure_config(path: &Path, cfg: &AppConfig) -> Result<(), ConfigErr
                 path: tmp_path.display().to_string(),
                 source,
             })?;
-        f.write_all(content.as_bytes())
-            .and_then(|_| f.sync_all())
+        if let Err(source) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
             .map_err(|source| ConfigError::Io {
                 path: tmp_path.display().to_string(),
                 source,
             })?;
+        if let Err(source) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            });
+        }
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(&tmp_path, content).map_err(|source| ConfigError::Io {
-            path: tmp_path.display().to_string(),
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io {
+            path: path.display().to_string(),
             source,
-        })?;
+        });
     }
-    fs::rename(&tmp_path, path).map_err(|source| ConfigError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
     Ok(())
 }
 

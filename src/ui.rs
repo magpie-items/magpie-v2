@@ -36,6 +36,34 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
+struct OneTimeLaunchCode {
+    code: String,
+    expires_at: chrono::DateTime<Utc>,
+    failed_attempts: u8,
+}
+
+/// Handle allowing the local CLI (`--open`) to mint a single-use, short-lived browser launch code
+/// exchanged via `POST /api/session/exchange` without embedding tokens in `GET /` or argv.
+#[derive(Clone)]
+pub struct UiLaunchHandle {
+    slot: Arc<std::sync::Mutex<Option<OneTimeLaunchCode>>>,
+}
+
+impl UiLaunchHandle {
+    pub fn mint_launch_code(&self, ttl_secs: i64) -> String {
+        let code = generate_ui_token();
+        let clamped = ttl_secs.clamp(5, 120);
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some(OneTimeLaunchCode {
+                code: code.clone(),
+                expires_at: Utc::now() + chrono::Duration::seconds(clamped),
+                failed_attempts: 0,
+            });
+        }
+        code
+    }
+}
+
 #[derive(Clone)]
 struct UiState {
     orch: Arc<Orchestrator>,
@@ -43,6 +71,7 @@ struct UiState {
     mcp_token: Arc<String>,
     expected_port: Option<u16>,
     rendered_html: Arc<String>,
+    launch_slot: Arc<std::sync::Mutex<Option<OneTimeLaunchCode>>>,
 }
 
 fn generate_ui_token() -> String {
@@ -143,10 +172,36 @@ async fn security_guard_middleware(
     }
 
     // 3. Strictly scoped per-process credentials (R2-P1-06):
-    //    - `/api/*` requires the human Control UI token (`ui_token`); MCP tokens are rejected.
+    //    - `POST /api/session/exchange` exchanges a single-use 60s `--open` launch code for
+    //      `ui_token`, requiring a strict loopback `Origin` header and `Sec-Fetch-Site: same-origin`
+    //      when present (never accepting cross-origin requests).
+    //    - All other `/api/*` endpoints require `ui_token`; MCP tokens are rejected with 403.
     //    - `/mcp` requires the separate scoped MCP token (`mcp_token`).
     let path = req.uri().path();
-    if path.starts_with("/api/") {
+    if path == "/api/session/exchange" && req.method() == Method::POST {
+        let origin_present_and_loopback = req
+            .headers()
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .map(|o| is_allowed_origin_header(o, state.expected_port))
+            .unwrap_or(false);
+        if !origin_present_and_loopback {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "origin_required_for_session_exchange" })),
+            )
+                .into_response();
+        }
+        if let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if !sfs.eq_ignore_ascii_case("same-origin") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "cross_site_session_exchange_blocked" })),
+                )
+                    .into_response();
+            }
+        }
+    } else if path.starts_with("/api/") {
         let header_tok = req
             .headers()
             .get("x-magpie-ui-token")
@@ -219,13 +274,13 @@ async fn security_guard_middleware(
 }
 
 /// Builds the hardened Control UI + Local Control API + Local MCP router with
-/// strictly separate credentials: `(Router, ui_token, mcp_token)` (R2-P1-06).
-pub fn ui_router_with_tokens(
+/// strictly separate credentials plus a `UiLaunchHandle` for `--open` 1-click browser unlock.
+pub fn ui_router_with_launch(
     orch: Arc<Orchestrator>,
     expected_port: Option<u16>,
     explicit_ui_token: Option<String>,
     explicit_mcp_token: Option<String>,
-) -> (Router, String, String) {
+) -> (Router, String, String, UiLaunchHandle) {
     let ui_token = explicit_ui_token
         .and_then(|t| validate_ui_token(&t).ok())
         .unwrap_or_else(generate_ui_token);
@@ -235,6 +290,10 @@ pub fn ui_router_with_tokens(
     if token_matches(&mcp_token, &ui_token) {
         mcp_token = generate_ui_token();
     }
+    let launch_slot = Arc::new(std::sync::Mutex::new(None));
+    let launch_handle = UiLaunchHandle {
+        slot: Arc::clone(&launch_slot),
+    };
     // NEVER embed credentials in unauthenticated `GET /` HTML (R2-P1-06).
     let state = UiState {
         orch,
@@ -242,11 +301,13 @@ pub fn ui_router_with_tokens(
         mcp_token: Arc::new(mcp_token.clone()),
         expected_port,
         rendered_html: Arc::new(DASHBOARD_HTML.to_string()),
+        launch_slot,
     };
 
     let router = Router::new()
         .route("/", get(index_html))
         .route("/mcp", post(post_mcp))
+        .route("/api/session/exchange", post(post_session_exchange))
         .route("/api/status", get(get_status))
         .route("/api/config/public", get(get_public_config))
         .route("/api/limits", get(get_limits).post(post_limits))
@@ -279,6 +340,19 @@ pub fn ui_router_with_tokens(
         ))
         .with_state(state);
 
+    (router, ui_token, mcp_token, launch_handle)
+}
+
+/// Builds the hardened Control UI + Local Control API + Local MCP router with
+/// strictly separate credentials: `(Router, ui_token, mcp_token)` (R2-P1-06).
+pub fn ui_router_with_tokens(
+    orch: Arc<Orchestrator>,
+    expected_port: Option<u16>,
+    explicit_ui_token: Option<String>,
+    explicit_mcp_token: Option<String>,
+) -> (Router, String, String) {
+    let (router, ui_token, mcp_token, _launch) =
+        ui_router_with_launch(orch, expected_port, explicit_ui_token, explicit_mcp_token);
     (router, ui_token, mcp_token)
 }
 
@@ -304,6 +378,66 @@ pub fn ui_router(orch: Arc<Orchestrator>) -> (Router, String) {
 
 async fn index_html(State(state): State<UiState>) -> Html<String> {
     Html((*state.rendered_html).clone())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionExchangePayload {
+    code: String,
+}
+
+async fn post_session_exchange(
+    State(state): State<UiState>,
+    Json(payload): Json<SessionExchangePayload>,
+) -> Response {
+    let provided = payload.code.trim();
+    if provided.len() != 64 || !provided.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid_or_expired_launch_code" })),
+        )
+            .into_response();
+    }
+    let Ok(mut slot) = state.launch_slot.lock() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "launch_slot_poisoned" })),
+        )
+            .into_response();
+    };
+    let now = Utc::now();
+    let matched = match slot.as_mut() {
+        Some(entry) if now <= entry.expires_at => {
+            if token_matches(provided, &entry.code) {
+                true
+            } else {
+                entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+                if entry.failed_attempts >= 3 {
+                    *slot = None;
+                }
+                false
+            }
+        }
+        Some(_) => {
+            *slot = None;
+            false
+        }
+        None => false,
+    };
+    if matched {
+        *slot = None;
+        (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "ui_token": state.ui_token.as_str() })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid_or_expired_launch_code" })),
+        )
+            .into_response()
+    }
 }
 
 async fn post_mcp(
@@ -925,9 +1059,31 @@ let savedReplies = [];
 let eventSource = null;
 const reconcileDrafts = new Map();
 
-function initTokenFromSessionOrFragment() {
+async function initTokenFromSessionOrFragment() {
   try {
     const hash = window.location.hash || "";
+    const launchMatch = hash.match(/(?:^#|&)launch=([0-9a-fA-F]{64})(?:&|$)/);
+    if (launchMatch && launchMatch[1]) {
+      const code = launchMatch[1];
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+      const res = await fetch("/api/session/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok && data.ui_token) {
+        UI_TOKEN = String(data.ui_token).trim();
+        sessionStorage.setItem("magpie_ui_token", UI_TOKEN);
+      } else {
+        UI_TOKEN = (sessionStorage.getItem("magpie_ui_token") || "").trim();
+        if (!UI_TOKEN) {
+          showError("Launch code expired or already used — paste token from .magpie-v2-api.token.");
+        }
+      }
+      updateAuthBar();
+      return;
+    }
     const m = hash.match(/(?:^#|&)token=([^&]+)/);
     if (m && m[1]) {
       UI_TOKEN = decodeURIComponent(m[1]).trim();
@@ -1384,12 +1540,14 @@ async function refresh() {
   }
 }
 
-initTokenFromSessionOrFragment();
-if (UI_TOKEN) {
-  connectEventStream();
-  loadReplies();
-  refresh();
-}
+(async () => {
+  await initTokenFromSessionOrFragment();
+  if (UI_TOKEN) {
+    connectEventStream();
+    loadReplies();
+    refresh();
+  }
+})();
 setInterval(() => { if (UI_TOKEN) refresh(); }, 2000);
 </script>
 </body>

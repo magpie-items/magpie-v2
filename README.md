@@ -34,34 +34,63 @@ Independent open-source Rust purchasing companion for Vinted feeds (`https://git
 - **27-Market Registry + `doctor` Proof Binding:** Exact HTTPS origins, whole-label matching, hard deny list, and `doctor` proofs bound to `(tool_version, probe_fingerprint, labels_hash)`.
 - **Financial & Unsettled-Payment Guards:** Exact sum check (`item + postage + fee === total`), single item ID match, single selected Bank card radio, zero Vinted balance, zero extra checkboxes/switches, zero unknown payment controls, inline `AtomicBool` Panic check, atomic SQLite `BEGIN IMMEDIATE` CAS `claim_pay_click`, identity-bound order confirmation, and automatic disarm/lock while any payment is unsettled.
 
-## Quick Start
+## Quick Start (3 Steps)
+
+### 1. Install `magpie-v2`
+
+**macOS / Linux (verified SHA-256 release binary):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.sh | sh
+```
+
+**Windows PowerShell (verified SHA-256 release binary):**
+
+```powershell
+irm https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.ps1 | iex
+```
+
+Or build from source:
 
 ```bash
 git clone https://github.com/magpie-items/magpie-v2.git
 cd magpie-v2
+cargo build --release --locked
+```
 
-# Build optimized release binary
-cargo build --release
+### 2. Run guided setup (creates `0600` `config.json`, tests token, signs in to Vinted & runs `doctor`)
 
+```bash
+magpie-v2 --setup
+```
+
+`--setup` detects Chrome, checks your Vinotify token live, sets spend limits in major currency (such as `50.00` GBP instead of `5000`), writes an owner-only `0600` `config.json`, and offers inline Vinted login and live `doctor` verification in one Chrome window.
+
+### 3. Start and open the unlocked Control UI in one step
+
+```bash
+magpie-v2 --open
+```
+
+`--open` launches your browser via an ephemeral `0600` redirect file carrying a single-use 60-second launch code exchanged over loopback `POST /api/session/exchange` (zero tokens on command lines, zero tokens embedded in `GET /` HTML).
+
+### Manual / Advanced CLI Commands
+
+```bash
 # Run built-in local synthetic latency benchmark (mock SSE + mock CDP)
-./target/release/magpie-v2 --benchmark --iterations 20
-
-# Create owner-only config (0600)
-cp config.example.json config.json
-chmod 600 config.json
-export MAGPIE_FEED_TOKEN="your-vinotify-integration-token"
+magpie-v2 --benchmark --iterations 20
 
 # Validate config permissions, profiles, ceilings, markets, and rules
-./target/release/magpie-v2 --config config.json --check-config
+magpie-v2 --config config.json --check-config
 
-# Sign in to Vinted manually inside your dedicated local Chrome profile
-./target/release/magpie-v2 --config config.json --profile uk-main --login UK
+# Sign in to Vinted manually inside a dedicated local Chrome profile
+magpie-v2 --config config.json --profile uk-main --login UK
 
 # Run live forced-practice doctor check (presses Buy now once, NEVER presses Pay)
-./target/release/magpie-v2 --config config.json --profile uk-main --doctor "https://www.vinted.co.uk/items/123456789"
+magpie-v2 --config config.json --profile uk-main --doctor "https://www.vinted.co.uk/items/123456789"
 
-# Start companion and open local Control Console at http://127.0.0.1:43121
-./target/release/magpie-v2 --config config.json --profile uk-main
+# Print ready-to-paste MCP client configuration (generic, claude, cursor, or codex)
+magpie-v2 --config config.json --print-mcp-config --mcp-client claude
 ```
 
 ## Local HTTP API & MCP Control
@@ -86,7 +115,7 @@ curl -sS -X POST -H "Authorization: Bearer ${UI_TOKEN}" -H "Content-Type: applic
   http://127.0.0.1:43121/api/limits
 ```
 
-- **MCP via `--mcp-stdio` (Claude Code / Codex / Cursor):** Reads the scoped MCP token from `MAGPIE_MCP_TOKEN` or `.magpie-v2-mcp.token`:
+- **MCP via `--mcp-stdio` (Claude Code / Codex / Cursor):** Print exact absolute-path config for your client with `magpie-v2 --print-mcp-config --mcp-client claude|cursor|codex`:
 
 ```json
 {

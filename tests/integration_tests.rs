@@ -5076,3 +5076,175 @@ async fn r4_budget_reconcile_sse_overflow_discovery_switch_nested_conflicts_and_
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// 42. Guided setup & 1-click `--open` launch exchange security regressions:
+/// - `POST /api/session/exchange` requires loopback Origin + Sec-Fetch-Site same-origin (when present).
+/// - Single-use 256-bit launch code succeeds once and rejects replay; 3 bad guesses burn the code.
+/// - Unauthenticated `GET /` HTML embeds ZERO tokens or launch codes.
+/// - `write_secure_config` refuses writing through a symlink and sets `0600` atomically.
+#[tokio::test]
+async fn easy_setup_launch_code_exchange_and_secure_config_guards() {
+    use magpie_v2::config::write_secure_config;
+    use magpie_v2::setup::{build_guided_config, write_ephemeral_ui_launcher, SetupParams};
+    use magpie_v2::ui::ui_router_with_launch;
+
+    let (ws_url, cdp_srv) = spawn_mock_cdp_server(0, 2_000, 299, 170).await;
+    let cdp = CdpClient::connect(&ws_url).await.unwrap();
+    let store = Store::open_in_memory().unwrap();
+    record_uk_doctor_pass(&store);
+    let cfg = make_test_config(ExecutionMode::FastHold, false);
+    let registry = cfg.build_market_registry().unwrap();
+    let compiled = CompiledEngine::compile(&cfg.purchase, &[], &registry).unwrap();
+    let tab_pool = WarmTabPool::new(cdp.clone(), &registry, 1, true);
+    let exec = Arc::new(CdpExecutionEngine::new(cdp, tab_pool));
+    let orch = Orchestrator::new(cfg, registry, compiled, store, exec);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let (router, ui_token, mcp_token, launch_handle) =
+        ui_router_with_launch(orch, Some(port), None, None);
+    let ui_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Before minting any launch code, exchange returns 401 (with valid loopback Origin)
+    let r_none = http
+        .post(format!("{base}/api/session/exchange"))
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": "a".repeat(64) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_none.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Mint launch code; unauthenticated GET / must NOT contain ui_token, mcp_token, or launch_code
+    let code1 = launch_handle.mint_launch_code(60);
+    let html = http.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
+    assert!(!html.contains(&ui_token));
+    assert!(!html.contains(&mcp_token));
+    assert!(!html.contains(&code1));
+
+    // 3. Missing Origin header -> 403 Forbidden
+    let r_no_origin = http
+        .post(format!("{base}/api/session/exchange"))
+        .json(&json!({ "code": code1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Cross-site Origin or Sec-Fetch-Site: cross-site -> 403 Forbidden
+    let r_bad_origin = http
+        .post(format!("{base}/api/session/exchange"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "code": code1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_cross_site = http
+        .post(format!("{base}/api/session/exchange"))
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&json!({ "code": code1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cross_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 5. Valid loopback Origin + Sec-Fetch-Site: same-origin exchanges ONCE for ui_token
+    let r_ok = http
+        .post(format!("{base}/api/session/exchange"))
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": code1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = r_ok.json().await.unwrap();
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["ui_token"], json!(ui_token));
+
+    // 6. Replaying the exact same launch code MUST fail with 401 (strictly single-use!)
+    let r_replay = http
+        .post(format!("{base}/api/session/exchange"))
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": code1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 7. Three wrong guesses MUST burn a freshly minted launch code!
+    let code2 = launch_handle.mint_launch_code(60);
+    let bad_guess = "f".repeat(64);
+    for _ in 0..3 {
+        let r_bad = http
+            .post(format!("{base}/api/session/exchange"))
+            .header("Origin", &base)
+            .json(&json!({ "code": bad_guess }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let r_burned = http
+        .post(format!("{base}/api/session/exchange"))
+        .header("Origin", &base)
+        .json(&json!({ "code": code2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_burned.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 8. write_secure_config writes 0600 atomically & refuses symlink targets; launcher cleans up
+    let dir = std::env::temp_dir().join(format!("magpie_easy_cfg_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.json");
+    let guided = build_guided_config(SetupParams {
+        feed_base_url: "https://vinotify.me".to_string(),
+        bearer_token: "vni_setup_test_token_12345".to_string(),
+        markets: vec!["UK".to_string()],
+        max_item_price_minor: 5_000,
+        max_checkout_total_minor: 6_500,
+        max_daily_spend_minor: 20_000,
+        max_daily_count: 5,
+        title_exclude_all: vec!["fake".to_string()],
+        chrome_path: None,
+        user_data_dir: dir.join(".magpie-v2-chrome-profile"),
+        debug_port: 9222,
+        db_path: dir.join("magpie-v2.sqlite3"),
+    })
+    .unwrap();
+    write_secure_config(&cfg_path, &guided).unwrap();
+    let reloaded = AppConfig::load_from_path(&cfg_path).unwrap();
+    assert_eq!(reloaded.purchase.mode, ExecutionMode::FastHold);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let sym_cfg = dir.join("symlink_config.json");
+        std::os::unix::fs::symlink(&cfg_path, &sym_cfg).unwrap();
+        assert!(
+            write_secure_config(&sym_cfg, &guided).is_err(),
+            "write_secure_config MUST refuse symlink targets"
+        );
+    }
+    let code3 = launch_handle.mint_launch_code(60);
+    let launcher_guard = write_ephemeral_ui_launcher(&dir, &base, &code3).unwrap();
+    assert!(launcher_guard.path().exists());
+    drop(launcher_guard);
+
+    ui_srv.abort();
+    cdp_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -5,6 +5,8 @@ config.local.json
 .magpie-v2-api.token
 .magpie-v2-mcp.token
 .magpie-token-*.tmp
+.magpie-config-*.tmp
+.magpie-v2-open-*.html
 .magpie-v2-chrome-profile/
 .magpie-v2-profile-*/
 data/
