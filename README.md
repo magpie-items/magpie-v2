@@ -58,13 +58,13 @@ cd magpie-v2
 cargo build --release --locked
 ```
 
-### 2. Run guided setup (creates `0600` `config.json`, tests token, signs in to Vinted & runs `doctor`)
+### 2. Run guided setup (creates `0600` `config.json`, optional token check, Vinted login & `doctor`)
 
 ```bash
 magpie-v2 --setup
 ```
 
-`--setup` detects Chrome, checks your Vinotify token live, sets spend limits in major currency (such as `50.00` GBP instead of `5000`), writes an owner-only `0600` `config.json`, and offers inline Vinted login and live `doctor` verification in one Chrome window.
+`--setup` detects Chrome, asks for your Vinotify token (with an opt-in connection check), sets spend limits in major currency (such as `50.00` GBP instead of `5000`), writes an owner-only `0600` `config.json`, and offers inline Vinted login and live `doctor` verification in one Chrome window.
 
 ### 3. Start and open the unlocked Control UI in one step
 

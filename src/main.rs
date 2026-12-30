@@ -63,8 +63,8 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     user_data_dir: Option<PathBuf>,
 
-    /// Run the guided first-run setup wizard to create an owner-only (0600) `config.json`,
-    /// test your Vinotify token, and optionally sign in to Vinted and run `--doctor`.
+    /// Run the guided first-run setup wizard to create an owner-only (0600) `config.json`
+    /// and optionally test your Vinotify token, sign in to Vinted, and run `--doctor`.
     #[arg(long)]
     setup: bool,
 

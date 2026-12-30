@@ -24,7 +24,7 @@ use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -429,54 +429,6 @@ fn prompt_line(label: &str) -> Result<String> {
     Ok(buf.trim().to_string())
 }
 
-/// Reads a secret token with terminal echo disabled on Unix TTYs (restoring echo on Drop).
-fn prompt_secret_line(label: &str) -> Result<String> {
-    print!("{label}");
-    io::stdout().flush()?;
-
-    #[cfg(unix)]
-    struct EchoGuard(bool);
-    #[cfg(unix)]
-    impl Drop for EchoGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                let _ = Command::new("stty")
-                    .arg("echo")
-                    .stdin(Stdio::inherit())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    let _guard = if io::stdin().is_terminal() {
-        let ok = Command::new("stty")
-            .arg("-echo")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        EchoGuard(ok)
-    } else {
-        EchoGuard(false)
-    };
-
-    let mut buf = String::new();
-    let n = io::stdin().read_line(&mut buf)?;
-    #[cfg(unix)]
-    if _guard.0 {
-        println!();
-    }
-    if n == 0 {
-        bail!("setup cancelled (end of input)");
-    }
-    Ok(buf.trim().to_string())
-}
-
 fn mask_token(tok: &str) -> String {
     let chars: Vec<char> = tok.chars().collect();
     if chars.len() <= 8 {
@@ -545,7 +497,7 @@ pub async fn run_interactive_setup(
         }
     };
 
-    // 2. Vinotify feed URL & Integration Token with live discovery check
+    // 2. Vinotify feed URL & Integration Token (optional connection check)
     let env_url = std::env::var("MAGPIE_FEED_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -559,8 +511,8 @@ pub async fn run_interactive_setup(
     println!("\nGet a read-only Integration API token (vni_...) from your Vinotify account settings.");
     let bearer_token = loop {
         let candidate = if let Some(ref existing) = env_token {
-            let input = prompt_secret_line(&format!(
-                "Vinotify token (hidden; press Enter to use MAGPIE_FEED_TOKEN {}): ",
+            let input = prompt_line(&format!(
+                "Vinotify token (press Enter to use MAGPIE_FEED_TOKEN {}): ",
                 mask_token(existing)
             ))?;
             if input.is_empty() {
@@ -569,13 +521,20 @@ pub async fn run_interactive_setup(
                 input
             }
         } else {
-            prompt_secret_line("Vinotify token (hidden input, paste + Enter): ")?
+            prompt_line("Paste your Vinotify token (vni_...): ")?
         };
         if candidate.is_empty() {
             println!("Token cannot be empty.");
             continue;
         }
-        println!("Testing token against {env_url} ...");
+        let check_now = prompt_yes_no(
+            &format!("Check this token with {env_url}{DEFAULT_DISCOVERY_PATH} now?"),
+            false,
+        )?;
+        if !check_now {
+            break candidate;
+        }
+        println!("Checking {env_url}{DEFAULT_DISCOVERY_PATH} ...");
         match DiscoveryClient::new(&env_url, &candidate, DEFAULT_DISCOVERY_PATH) {
             Ok(client) => match client.discover(&[]).await {
                 Ok(disc) => {
@@ -597,7 +556,8 @@ pub async fn run_interactive_setup(
                 }
                 Err(e) => {
                     println!("Connection check failed: {e}");
-                    let choice = prompt_line("Type [r] retry token, [s] save anyway, or [q] quit [r]: ")?;
+                    let choice =
+                        prompt_line("Type [r] retry token, [s] save anyway, or [q] quit [r]: ")?;
                     match choice.to_ascii_lowercase().as_str() {
                         "s" => break candidate,
                         "q" => bail!("setup cancelled"),
