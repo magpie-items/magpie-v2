@@ -9,5 +9,6 @@ pub mod markets;
 pub mod mcp;
 pub mod rules;
 pub mod setup;
+pub mod setup_ui;
 pub mod store;
 pub mod ui;

@@ -58,15 +58,17 @@ cd magpie-v2
 cargo build --release --locked
 ```
 
-### 2. Run guided setup (creates `0600` `config.json`, optional token check, Vinted login & `doctor`)
+### 2. Run `magpie-v2` (opens the Browser GUI Setup on first run)
 
 ```bash
-magpie-v2 --setup
+magpie-v2
 ```
 
-`--setup` detects Chrome, asks for your Vinotify token (with an opt-in connection check), sets spend limits in major currency (such as `50.00` GBP instead of `5000`), writes an owner-only `0600` `config.json`, and offers inline Vinted login and live `doctor` verification in one Chrome window.
+When `config.json` does not exist, `magpie-v2` opens a local browser setup page on `127.0.0.1` where you paste your Vinotify token (with an opt-in Check Token button), pick your Vinted market(s), set spend safety limits in major currency (such as `50.00` GBP instead of `5000`), save an owner-only `0600` `config.json`, sign in to Vinted in Chrome, run a live `doctor` check, and click **Start Magpie & Open Control UI**.
 
-### 3. Start and open the unlocked Control UI in one step
+You can re-open the browser setup wizard anytime with `magpie-v2 --setup`, or use terminal prompts with `magpie-v2 --setup-cli`.
+
+### 3. Next time, start and open the unlocked Control UI in one step
 
 ```bash
 magpie-v2 --open
@@ -77,6 +79,10 @@ magpie-v2 --open
 ### Manual / Advanced CLI Commands
 
 ```bash
+# Open the browser GUI setup wizard explicitly (or --setup-cli for terminal prompts)
+magpie-v2 --setup
+magpie-v2 --setup-cli
+
 # Run built-in local synthetic latency benchmark (mock SSE + mock CDP)
 magpie-v2 --benchmark --iterations 20
 

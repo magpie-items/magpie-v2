@@ -5248,3 +5248,370 @@ async fn easy_setup_launch_code_exchange_and_secure_config_guards() {
     cdp_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 43. Browser GUI setup wizard (`src/setup_ui.rs`) security, opt-in token check, overwrite guard,
+///     owner-only 0600 config creation, and StartRuntime handoff.
+#[tokio::test]
+async fn browser_gui_setup_security_save_test_token_and_finish() {
+    use axum::routing::get;
+    use magpie_v2::setup_ui::{build_setup_router, SetupOutcome, SetupUiOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("magpie_setup_ui_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.json");
+
+    // Local mock Vinotify /discovery/v2 server with explicit hit counter (must stay 0 until user clicks Check Token)
+    let disc_hits = Arc::new(AtomicUsize::new(0));
+    let disc_hits_c = Arc::clone(&disc_hits);
+    let mock_disc = axum::Router::new().route(
+        "/api/v1/integrations/discovery/v2",
+        get(move |headers: axum::http::HeaderMap| {
+            let hits = Arc::clone(&disc_hits_c);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth != "Bearer vni_gui_test_token_999" {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({ "detail": "invalid token" })),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({
+                        "account_fingerprint": "acct_fp_gui_test_1",
+                        "searches": [
+                            { "id": 101, "name": "Nike Dunk UK" },
+                            { "id": 102, "name": "Patagonia Fleece" }
+                        ]
+                    })),
+                )
+            }
+        }),
+    );
+    let disc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let disc_port = disc_listener.local_addr().unwrap().port();
+    let disc_base = format!("http://127.0.0.1:{disc_port}");
+    let disc_srv = tokio::spawn(async move {
+        let _ = axum::serve(disc_listener, mock_disc).await;
+    });
+
+    let setup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let setup_port = setup_listener.local_addr().unwrap().port();
+    let setup_base = format!("http://127.0.0.1:{setup_port}");
+    let (router, setup_token, launch_handle, outcome_rx) = build_setup_router(SetupUiOptions {
+        config_path: cfg_path.clone(),
+        cdp_port_override: Some(9229),
+        user_data_dir_override: Some(dir.join(".profile-gui")),
+        feed_base_url: disc_base.clone(),
+        env_token: None,
+        expected_port: Some(setup_port),
+    });
+    let setup_srv = tokio::spawn(async move {
+        let _ = axum::serve(setup_listener, router).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. GET / must NEVER embed setup_token and must set hardened security headers
+    let idx = http.get(format!("{setup_base}/")).send().await.unwrap();
+    assert_eq!(idx.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        idx.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        idx.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let html = idx.text().await.unwrap();
+    assert!(!html.contains(&setup_token), "GET / must never embed setup_token");
+
+    // 2. DNS rebinding & cross-site CSRF blocks
+    let r_bad_host = http
+        .get(format!("{setup_base}/setup/api/state"))
+        .header("Host", format!("evil.example:{setup_port}"))
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_bad_origin = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("Origin", "https://evil.example")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_no_origin = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_cross_site = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cross_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Unauthenticated state/save rejected with 401
+    let r_unauth = http
+        .get(format!("{setup_base}/setup/api/state"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 4. Single-use launch code exchange + 3-attempt burn
+    let code_burn = launch_handle.mint_launch_code(60);
+    for _ in 0..3 {
+        let r = http
+            .post(format!("{setup_base}/setup/api/session/exchange"))
+            .header("Origin", &setup_base)
+            .header("Sec-Fetch-Site", "same-origin")
+            .json(&json!({ "code": "a".repeat(64) }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let r_burned = http
+        .post(format!("{setup_base}/setup/api/session/exchange"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": code_burn }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_burned.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let code_ok = launch_handle.mint_launch_code(60);
+    let r_ex = http
+        .post(format!("{setup_base}/setup/api/session/exchange"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": code_ok }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ex.status(), reqwest::StatusCode::OK);
+    let ex_body: serde_json::Value = r_ex.json().await.unwrap();
+    assert_eq!(ex_body["setup_token"], json!(setup_token));
+
+    let r_replay = http
+        .post(format!("{setup_base}/setup/api/session/exchange"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": code_ok }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 5. State loads 27 markets & zero discovery network requests happened automatically!
+    let r_st = http
+        .get(format!("{setup_base}/setup/api/state"))
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_st.status(), reqwest::StatusCode::OK);
+    let st_body: serde_json::Value = r_st.json().await.unwrap();
+    assert_eq!(st_body["markets"].as_array().unwrap().len(), 27);
+    assert_eq!(st_body["config_exists"], json!(false));
+    assert_eq!(st_body["saved"], json!(false));
+    assert_eq!(disc_hits.load(Ordering::SeqCst), 0, "setup MUST NOT hit /discovery/v2 automatically");
+
+    // 6. Explicit Check Token calls /discovery/v2 once and returns search count
+    let r_test = http
+        .post(format!("{setup_base}/setup/api/test-token"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({ "bearer_token": "vni_gui_test_token_999" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_test.status(), reqwest::StatusCode::OK);
+    let test_body: serde_json::Value = r_test.json().await.unwrap();
+    assert_eq!(test_body["search_count"], json!(2));
+    assert_eq!(disc_hits.load(Ordering::SeqCst), 1);
+
+    // 7. Start Magpie BEFORE saving config must fail cleanly
+    let r_premature = http
+        .post(format!("{setup_base}/setup/api/finish"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({ "start_magpie": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_premature.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 8. Unknown fields & ceiling breach rejected; valid save writes 0600 safe config
+    let r_unknown = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({
+            "bearer_token": "vni_gui_test_token_999",
+            "markets": ["UK"],
+            "max_item_price": "50.00",
+            "max_checkout_total": "65.00",
+            "max_daily_spend": "200.00",
+            "max_daily_count": 5,
+            "extra_evil_field": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unknown.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let r_cap = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({
+            "bearer_token": "vni_gui_test_token_999",
+            "markets": ["UK"],
+            "max_item_price": "9999.00",
+            "max_checkout_total": "9999.00",
+            "max_daily_spend": "9999.00",
+            "max_daily_count": 5
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cap.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_save = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({
+            "bearer_token": "vni_gui_test_token_999",
+            "markets": ["UK", "FR"],
+            "max_item_price": "45.50",
+            "max_checkout_total": "60.00",
+            "max_daily_spend": "180.00",
+            "max_daily_count": 4,
+            "title_exclude_all": "fake, replica"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_save.status(), reqwest::StatusCode::OK);
+
+    let loaded = AppConfig::load_from_path(&cfg_path).unwrap();
+    assert_eq!(loaded.purchase.mode, ExecutionMode::FastHold);
+    assert!(!loaded.purchase.enable_auto_submit);
+    assert!(!loaded.ui.mcp_allow_turbo_arm);
+    assert_eq!(loaded.purchase.markets, vec!["UK", "FR"]);
+    assert_eq!(loaded.purchase.max_item_price_minor, 4_550);
+    assert_eq!(loaded.purchase.max_checkout_total_minor, 6_000);
+    assert_eq!(loaded.purchase.max_daily_spend_minor, 18_000);
+    assert_eq!(loaded.purchase.max_daily_count, 4);
+    assert_eq!(loaded.browser.debug_port, 9229);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 9. Finish with start_magpie=true triggers SetupOutcome::StartRuntime
+    let r_fin = http
+        .post(format!("{setup_base}/setup/api/finish"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({ "start_magpie": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fin.status(), reqwest::StatusCode::OK);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), outcome_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, SetupOutcome::StartRuntime);
+
+    // 10. A second Setup UI session against the existing config.json MUST require overwrite=true
+    let setup2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let setup2_port = setup2_listener.local_addr().unwrap().port();
+    let setup2_base = format!("http://127.0.0.1:{setup2_port}");
+    let (router2, token2, _, _rx2) = build_setup_router(SetupUiOptions {
+        config_path: cfg_path.clone(),
+        cdp_port_override: None,
+        user_data_dir_override: None,
+        feed_base_url: disc_base.clone(),
+        env_token: None,
+        expected_port: Some(setup2_port),
+    });
+    let setup2_srv = tokio::spawn(async move {
+        let _ = axum::serve(setup2_listener, router2).await;
+    });
+    let r_conflict = http
+        .post(format!("{setup2_base}/setup/api/save"))
+        .header("Origin", &setup2_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &token2)
+        .json(&json!({
+            "bearer_token": "vni_gui_test_token_999",
+            "markets": ["UK"],
+            "max_item_price": "50.00",
+            "max_checkout_total": "65.00",
+            "max_daily_spend": "200.00",
+            "max_daily_count": 5,
+            "overwrite": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+    let r_overwrite = http
+        .post(format!("{setup2_base}/setup/api/save"))
+        .header("Origin", &setup2_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &token2)
+        .json(&json!({
+            "bearer_token": "vni_gui_test_token_999",
+            "markets": ["UK"],
+            "max_item_price": "50.00",
+            "max_checkout_total": "65.00",
+            "max_daily_spend": "200.00",
+            "max_daily_count": 5,
+            "overwrite": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_overwrite.status(), reqwest::StatusCode::OK);
+
+    setup_srv.abort();
+    setup2_srv.abort();
+    disc_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

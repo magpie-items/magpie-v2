@@ -33,9 +33,10 @@ use magpie_v2::setup::{
     open_path_in_browser, render_mcp_client_config, resolve_absolute_path, run_interactive_setup,
     write_ephemeral_ui_launcher, EphemeralLauncherGuard, McpClientKind,
 };
+use magpie_v2::setup_ui::{run_browser_setup, SetupOutcome};
 use magpie_v2::store::Store;
 use magpie_v2::ui::ui_router_with_launch;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -63,10 +64,14 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     user_data_dir: Option<PathBuf>,
 
-    /// Run the guided first-run setup wizard to create an owner-only (0600) `config.json`
-    /// and optionally test your Vinotify token, sign in to Vinted, and run `--doctor`.
+    /// Open the local browser GUI setup wizard (`127.0.0.1`) to create an owner-only (0600)
+    /// `config.json`, optionally check your Vinotify token, sign in to Vinted, and run `doctor`.
     #[arg(long)]
     setup: bool,
+
+    /// Run the terminal-only guided setup wizard instead of the browser GUI setup page.
+    #[arg(long)]
+    setup_cli: bool,
 
     /// Automatically open the unlocked Control UI in your browser on startup (uses a single-use
     /// 60-second launch code via an ephemeral 0600 redirect file; zero tokens on command lines).
@@ -166,8 +171,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if cli.setup {
+    if cli.setup_cli {
         return run_interactive_setup(&cli.config, cli.cdp_port, cli.user_data_dir.clone()).await;
+    }
+
+    let mut auto_open_ui = cli.open;
+    if cli.setup {
+        match run_browser_setup(&cli.config, cli.cdp_port, cli.user_data_dir.clone()).await? {
+            SetupOutcome::Exit => return Ok(()),
+            SetupOutcome::StartRuntime => {
+                auto_open_ui = true;
+            }
+        }
     }
 
     if cli.mcp_stdio {
@@ -217,30 +232,32 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if !cli.config.exists() {
-        if std::io::stdin().is_terminal() && !cli.check_config {
-            print!(
-                "Config file {} not found. Run guided setup now? [Y/n]: ",
+    if let Ok(meta) = std::fs::symlink_metadata(&cli.config) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            bail!(
+                "config path {} must be a regular non-symlink file",
                 cli.config.display()
             );
-            let _ = std::io::stdout().flush();
-            let mut ans = String::new();
-            if std::io::stdin().read_line(&mut ans).is_ok() {
-                let low = ans.trim().to_ascii_lowercase();
-                if low.is_empty() || low == "y" || low == "yes" {
-                    return run_interactive_setup(
-                        &cli.config,
-                        cli.cdp_port,
-                        cli.user_data_dir.clone(),
-                    )
-                    .await;
-                }
+        }
+    }
+
+    if !cli.config.exists() {
+        if cli.check_config
+            || cli.login.is_some()
+            || cli.doctor.is_some()
+            || cli.doctor_capture.is_some()
+        {
+            bail!(
+                "config file {} not found; run 'magpie-v2 --setup' to create it",
+                cli.config.display()
+            );
+        }
+        match run_browser_setup(&cli.config, cli.cdp_port, cli.user_data_dir.clone()).await? {
+            SetupOutcome::Exit => return Ok(()),
+            SetupOutcome::StartRuntime => {
+                auto_open_ui = true;
             }
         }
-        bail!(
-            "config file {} not found; run 'magpie-v2 --setup' to create it",
-            cli.config.display()
-        );
     }
 
     let mut config = AppConfig::load_from_path(&cli.config)
@@ -663,7 +680,7 @@ async fn main() -> Result<()> {
     let launcher_slot: Arc<std::sync::Mutex<Option<EphemeralLauncherGuard>>> =
         Arc::new(std::sync::Mutex::new(None));
     let _launcher_drop_guard = ClearLauncherOnDrop(Arc::clone(&launcher_slot));
-    if cli.open {
+    if auto_open_ui {
         let launch_code = ui_launch.mint_launch_code(60);
         let launcher_dir = config
             .storage

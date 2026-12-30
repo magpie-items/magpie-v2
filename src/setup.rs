@@ -30,10 +30,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use url::Url;
 
-const DEFAULT_VINOTIFY_BASE_URL: &str = "https://vinotify.me";
+pub const DEFAULT_VINOTIFY_BASE_URL: &str = "https://vinotify.me";
 const DEFAULT_SSE_PATH: &str = "/api/v1/integrations/events/stream";
 const DEFAULT_BATCH_PATH: &str = "/api/v1/integrations/events/batch";
-const DEFAULT_DISCOVERY_PATH: &str = "/api/v1/integrations/discovery/v2";
+pub const DEFAULT_DISCOVERY_PATH: &str = "/api/v1/integrations/discovery/v2";
 const DEFAULT_RESELLING_IMPORT_PATH: &str = "/api/v1/integrations/reselling/orders/import";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -429,7 +429,7 @@ fn prompt_line(label: &str) -> Result<String> {
     Ok(buf.trim().to_string())
 }
 
-fn mask_token(tok: &str) -> String {
+pub(crate) fn mask_token(tok: &str) -> String {
     let chars: Vec<char> = tok.chars().collect();
     if chars.len() <= 8 {
         return "****".to_string();
