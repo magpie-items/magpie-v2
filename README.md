@@ -1,10 +1,17 @@
-# Magpie v2 (`magpie-v2`) — Alpha (`v2.0.0-alpha.1`, Testing Only)
+# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.1`)
 
 > **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.1`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
 
-Independent open-source Rust purchasing companion for Vinted feeds (`https://github.com/magpie-items/magpie-v2`), speaking raw Chrome DevTools Protocol (CDP) over WebSockets with zero Playwright and zero Node.js overhead.
+Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted API / SSE / webhook feeds**, **Vinted auto-reserve (`fast_hold`)**, and **Vinted autobuy / autocop** across **27 Vinted markets** (`vinted.co.uk`, `vinted.fr`, `vinted.de`, `vinted.it`, `vinted.es`, `vinted.nl`, `vinted.pl`, `vinted.com`, `vinted.com.au`, and EU/UK regions). Magpie v2 connects to [Vinotify](https://vinotify.me) Integration API alerts or local webhooks, speaks raw Chrome DevTools Protocol (CDP) over WebSockets with zero Playwright and zero Node.js overhead, and includes a browser GUI setup wizard, local HTTP control API, and MCP server.
 
 > **Disclaimer & Account Safety Notice:** Magpie v2 is an independent open-source project running 100% locally on your own device. It is not affiliated with or endorsed by Vinted. Browser automation may violate Vinted policies or trigger rate limits, verification challenges, or account restrictions. Magpie NEVER creates, warms, hosts, or sells Vinted accounts, and NEVER exports cookies, storage, passwords, or payment card fields.
+
+## Vinted Alerts, API Integrations & Supported Markets
+
+- **Real-Time Vinted Alerts & Notifications:** Streams instant listing events over HTTP/2 SSE from the Vinotify Integration API (`GET /api/v1/integrations/events/stream`) with automatic batch long-poll fallback (`POST /api/v1/integrations/events/batch`), `/discovery/v2` search sync, and an optional local webhook endpoint (`POST /webhook`) for custom Vinted monitor or notifier pipelines.
+- **Vinted Monitor, Deal Filter & Reselling Workflows:** Evaluates incoming Vinted deals in `< 50 µs` with brand, keyword, size, price, seller review/rating, estimated total, and repost filters, plus JSON/CSV local order exports and optional Vinotify Reselling V3 sync.
+- **Local Control HTTP API & MCP Server:** Exposes a loopback-only REST API (`http://127.0.0.1:43121/api/*`) and Model Context Protocol (MCP) server (`POST /mcp` and `--mcp-stdio`) for scripts and local AI agents (Claude Code, Cursor, Codex).
+- **27 Supported Vinted Markets:** `UK` (`vinted.co.uk`), `FR` (`vinted.fr`), `DE` (`vinted.de`), `IT` (`vinted.it`), `ES` (`vinted.es`), `NL` (`vinted.nl`), `PL` (`vinted.pl`), `US` (`vinted.com`), `AU` (`vinted.com.au`), `IE`, `BE`, `LU`, `AT`, `PT`, `CZ`, `SK`, `LT`, `LV`, `HU`, `RO`, `HR`, `SI`, `FI`, `SE`, `DK`, `GR`, and `EE`.
 
 ## Architecture Highlights
 
