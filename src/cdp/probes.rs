@@ -33,7 +33,15 @@ const LISTING_PROBE_BODY: &str = r#"
     return r.width > 0 && r.height > 0;
   };
   const classify = () => {
-    const bodyText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 4000) : "");
+    let bodyText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 4000) : "");
+    // Strip untrusted seller listing title / description so seller text cannot trigger false 429/captcha states.
+    for (const sel of ['h1', '[data-testid="item-description"]', '[itemprop="description"]']) {
+      const n = document.querySelector(sel);
+      if (n && n.innerText) {
+        const t = n.innerText.trim();
+        if (t.length > 0) bodyText = bodyText.split(t).join(" ");
+      }
+    }
     const path = location.pathname.toLowerCase();
     if (document.querySelector('[data-testid="captcha"],[data-testid="captcha-challenge"],iframe[src*="captcha"],[aria-label*="captcha" i]') || /captcha|security check|verify you are human/i.test(bodyText) || path.includes("captcha")) return "captcha";
     if (document.querySelector('[data-testid="rate-limited"],[data-testid="too-many-requests"]') || /too many requests|rate[- ]limit(?:ed| exceeded)|(?:http|error|status)\s*429\b/i.test(bodyText)) return "rate_limited";
@@ -373,14 +381,15 @@ const RECONCILE_PROBE_BODY: &str = r#"
 (function() {
   const url = location.href;
   const path = location.pathname.toLowerCase();
+  const stillOnCheckout = path.includes("/checkout");
   const bodyText = (document.body && document.body.innerText ? document.body.innerText.slice(0, 4000) : "");
-  const hasCaptcha = Boolean(document.querySelector('[data-testid="captcha"],[data-testid="captcha-challenge"],iframe[src*="captcha"]')) || /captcha|security check|verify you are human/i.test(bodyText);
-  const hasRateLimit = Boolean(document.querySelector('[data-testid="rate-limited"],[data-testid="too-many-requests"]')) || /too many requests|status\s*429\b/i.test(bodyText);
-  const hasVerification = Boolean(document.querySelector('[data-testid="purchase-verification"],[data-testid="payment-verification"],[data-testid="3ds-challenge"],[data-testid="identity-check"]')) || /3d secure|one[- ]time passcode|payment verification/i.test(bodyText) || path.includes("3ds") || path.includes("verification");
-  const hasPending = Boolean(document.querySelector('[data-testid="payment-pending"],[data-testid="order-processing"],[data-testid="purchase-processing"]')) || /payment (?:is )?pending|processing (?:your )?payment|authori[sz]ing (?:your )?payment|confirming (?:your )?payment/i.test(bodyText);
-  const hasFailed = Boolean(document.querySelector('[data-testid="payment-failed"],[data-testid="payment-error"],[data-testid="order-cancelled"],[data-testid="purchase-failed"]')) || /payment (?:was )?(?:failed|declined|rejected|cancelled|canceled|unsuccessful)|card (?:was )?declined|order (?:was )?(?:cancelled|canceled)|transaction (?:failed|declined)/i.test(bodyText);
+  const hasCaptcha = Boolean(document.querySelector('[data-testid="captcha"],[data-testid="captcha-challenge"],iframe[src*="captcha"]')) || (!stillOnCheckout && /captcha|security check|verify you are human/i.test(bodyText));
+  const hasRateLimit = Boolean(document.querySelector('[data-testid="rate-limited"],[data-testid="too-many-requests"]')) || (!stillOnCheckout && /too many requests|status\s*429\b/i.test(bodyText));
+  const hasVerification = Boolean(document.querySelector('[data-testid="purchase-verification"],[data-testid="payment-verification"],[data-testid="3ds-challenge"],[data-testid="identity-check"]')) || (!stillOnCheckout && /3d secure|one[- ]time passcode|payment verification/i.test(bodyText)) || path.includes("3ds") || path.includes("verification");
+  const hasPending = Boolean(document.querySelector('[data-testid="payment-pending"],[data-testid="order-processing"],[data-testid="purchase-processing"]')) || (!stillOnCheckout && /payment (?:is )?pending|processing (?:your )?payment|authori[sz]ing (?:your )?payment|confirming (?:your )?payment/i.test(bodyText));
+  const hasFailed = Boolean(document.querySelector('[data-testid="payment-failed"],[data-testid="payment-error"],[data-testid="order-cancelled"],[data-testid="purchase-failed"]')) || (!stillOnCheckout && /payment (?:was )?(?:failed|declined|rejected|cancelled|canceled|unsuccessful)|card (?:was )?declined|order (?:was )?(?:cancelled|canceled)|transaction (?:failed|declined)/i.test(bodyText));
   const hasLogin = Boolean(document.querySelector('[data-testid="login-page"],[data-testid="login-form"]')) || path.endsWith("/login");
-  const hasSuccess = Boolean(document.querySelector('[data-testid="order-success"],[data-testid="purchase-confirmation"],[data-testid="order-confirmed"]')) || /order confirmed|purchase confirmed|thank you for your purchase/i.test(bodyText) || path.includes("order-confirm");
+  const hasSuccess = Boolean(document.querySelector('[data-testid="order-success"],[data-testid="purchase-confirmation"],[data-testid="order-confirmed"]')) || (!stillOnCheckout && /order confirmed|purchase confirmed|thank you for your purchase/i.test(bodyText)) || path.includes("order-confirm");
 
   let state = "unknown";
   if (hasCaptcha) state = "captcha";

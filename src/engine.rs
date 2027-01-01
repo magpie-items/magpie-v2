@@ -603,7 +603,9 @@ impl Orchestrator {
         list
     }
 
-    fn try_reserve_hold_slot(&self, max_active_holds: usize) -> Option<HoldSlotGuard> {
+    fn try_reserve_hold_slot_live(&self) -> Option<HoldSlotGuard> {
+        let limits_guard = self.limits.read().unwrap_or_else(|e| e.into_inner());
+        let max_active_holds = limits_guard.max_active_holds;
         let mut tracker = self.held_tabs.lock().ok()?;
         let occupied = tracker
             .tabs
@@ -614,6 +616,7 @@ impl Orchestrator {
             return None;
         }
         tracker.in_flight += 1;
+        drop(limits_guard);
         Some(HoldSlotGuard {
             tracker: Arc::clone(&self.held_tabs),
             released: false,
@@ -656,21 +659,39 @@ impl Orchestrator {
             if let Err(err) = self.executor.close_tab(&tab.target_id).await {
                 // Failed browser closure: hold `limits` read lock ACROSS `held_tabs` restoration
                 // (lock order `limits -> held_tabs`, eliminating P2-03/P2-04 race!).
+                // Only restore if the tab was NOT already closed externally while awaiting close_tab.
                 let limits_guard = self.limits.read().unwrap_or_else(|e| e.into_inner());
                 let live_ttl = limits_guard.hold_ttl_seconds;
-                let mut restored = tab;
-                if live_ttl > 0 {
-                    let tightened = restored.held_at + ChronoDuration::seconds(live_ttl as i64);
-                    restored.expires_at = Some(match restored.expires_at {
-                        Some(old) => old.min(tightened),
-                        None => tightened,
-                    });
-                }
+                let mut closed_externally = false;
                 if let Ok(mut tracker) = self.held_tabs.lock() {
-                    tracker.closing.remove(attempt_id);
-                    tracker.tabs.insert(attempt_id.to_string(), restored);
+                    match tracker.closing.get(attempt_id) {
+                        Some((_, false)) => {
+                            let mut restored = tab;
+                            if live_ttl > 0 {
+                                let tightened =
+                                    restored.held_at + ChronoDuration::seconds(live_ttl as i64);
+                                restored.expires_at = Some(match restored.expires_at {
+                                    Some(old) => old.min(tightened),
+                                    None => tightened,
+                                });
+                            }
+                            tracker.closing.remove(attempt_id);
+                            tracker.tabs.insert(attempt_id.to_string(), restored);
+                        }
+                        _ => {
+                            closed_externally = true;
+                        }
+                    }
                 }
                 drop(limits_guard);
+                if closed_externally {
+                    // External closure already won while close_tab errored; finish persistence idempotently.
+                    let _ = self.store.release_held_attempt(attempt_id, reason);
+                    if let Ok(mut tracker) = self.held_tabs.lock() {
+                        tracker.closing.remove(attempt_id);
+                    }
+                    return Ok(());
+                }
                 return Err(format!("close_tab_failed:{err}"));
             }
             if let Ok(mut tracker) = self.held_tabs.lock() {
@@ -1715,10 +1736,10 @@ impl Orchestrator {
             }
         }
 
-        // FastHold Auto-Reserve concurrency ceiling (reaps expired holds & atomically reserves slot!)
+        // FastHold Auto-Reserve concurrency ceiling (reaps expired holds & atomically reserves slot under live limit!)
         let hold_slot_guard = if mode == ExecutionMode::FastHold {
             let _ = self.reap_expired_holds().await;
-            match self.try_reserve_hold_slot(limits.max_active_holds) {
+            match self.try_reserve_hold_slot_live() {
                 Some(g) => Some(g),
                 None => {
                     return (

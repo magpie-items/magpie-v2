@@ -2,8 +2,9 @@
 //! and account-scoped search discovery (`GET /api/v1/integrations/discovery/v2`).
 
 use crate::feed::{
-    build_http_client, normalize_feed_event, now_us, parse_retry_after_header, DiscoveryResult,
-    DiscoverySearch, FeedError, FeedEvent, FeedTransport,
+    build_http_client, normalize_feed_event, now_us, parse_retry_after_header,
+    read_bounded_response_text, resolve_same_origin_feed_url, DiscoveryResult, DiscoverySearch,
+    FeedError, FeedEvent, FeedTransport,
 };
 use chrono::Utc;
 use reqwest::StatusCode;
@@ -30,9 +31,8 @@ pub struct BatchFeedPage {
 }
 
 pub struct DiscoveryClient {
-    base_url: Url,
+    endpoint_url: Url,
     bearer_token: String,
-    discovery_path: String,
     http: reqwest::Client,
 }
 
@@ -42,13 +42,11 @@ impl DiscoveryClient {
         bearer_token: &str,
         discovery_path: &str,
     ) -> Result<Self, FeedError> {
-        let base_url =
-            Url::parse(base_url).map_err(|e| FeedError::SchemaInvalid(format!("base_url: {e}")))?;
+        let endpoint_url = resolve_same_origin_feed_url(base_url, discovery_path)?;
         let http = build_http_client(Some(30))?;
         Ok(Self {
-            base_url,
+            endpoint_url,
             bearer_token: bearer_token.to_string(),
-            discovery_path: discovery_path.to_string(),
             http,
         })
     }
@@ -71,13 +69,9 @@ impl DiscoveryClient {
         search_allowlist: &[String],
         expected_account_fingerprint: Option<&str>,
     ) -> Result<DiscoveryResult, FeedError> {
-        let url = self
-            .base_url
-            .join(&self.discovery_path)
-            .map_err(|e| FeedError::SchemaInvalid(format!("discovery_path: {e}")))?;
         let resp = self
             .http
-            .get(url)
+            .get(self.endpoint_url.clone())
             .header("Accept", "application/json")
             .bearer_auth(&self.bearer_token)
             .send()
@@ -96,22 +90,22 @@ impl DiscoveryClient {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
-            let body: Option<Value> = resp.json().await.ok();
+            let raw = read_bounded_response_text(resp, 64 * 1024).await;
+            let body: Option<Value> = serde_json::from_str(&raw).ok();
             return Err(FeedError::RateLimited {
                 retry_after_secs: parse_retry_after_header(hdr.as_deref(), body.as_ref()),
             });
         }
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_bounded_response_text(resp, 64 * 1024).await;
             return Err(FeedError::Http {
                 status: status.as_u16(),
                 message: text,
             });
         }
 
-        let body: Value = resp
-            .json()
-            .await
+        let raw = read_bounded_response_text(resp, 2 * 1024 * 1024).await;
+        let body: Value = serde_json::from_str(&raw)
             .map_err(|e| FeedError::SchemaInvalid(format!("invalid JSON: {e}")))?;
 
         let fp = body
@@ -202,9 +196,8 @@ impl DiscoveryClient {
 }
 
 pub struct BatchFeedClient {
-    base_url: Url,
+    endpoint_url: Url,
     bearer_token: String,
-    batch_path: String,
     long_poll_seconds: u64,
     http: reqwest::Client,
 }
@@ -216,13 +209,11 @@ impl BatchFeedClient {
         batch_path: &str,
         long_poll_seconds: u64,
     ) -> Result<Self, FeedError> {
-        let base_url =
-            Url::parse(base_url).map_err(|e| FeedError::SchemaInvalid(format!("base_url: {e}")))?;
+        let endpoint_url = resolve_same_origin_feed_url(base_url, batch_path)?;
         let http = build_http_client(Some(long_poll_seconds.saturating_add(15)))?;
         Ok(Self {
-            base_url,
+            endpoint_url,
             bearer_token: bearer_token.to_string(),
-            batch_path: batch_path.to_string(),
             long_poll_seconds,
             http,
         })
@@ -234,10 +225,7 @@ impl BatchFeedClient {
         cursors: &HashMap<String, String>,
         default_cursor: &str,
     ) -> Result<BatchFeedPage, FeedError> {
-        let url = self
-            .base_url
-            .join(&self.batch_path)
-            .map_err(|e| FeedError::SchemaInvalid(format!("batch_path: {e}")))?;
+        let url = self.endpoint_url.clone();
 
         let mut scoped_cursors = HashMap::new();
         for id in search_ids {
@@ -287,13 +275,15 @@ impl BatchFeedClient {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
-            let body: Option<Value> = resp.json().await.ok();
+            let raw = read_bounded_response_text(resp, 64 * 1024).await;
+            let body: Option<Value> = serde_json::from_str(&raw).ok();
             return Err(FeedError::RateLimited {
                 retry_after_secs: parse_retry_after_header(hdr.as_deref(), body.as_ref()),
             });
         }
         if status == StatusCode::GONE {
-            let body: Option<Value> = resp.json().await.ok();
+            let raw = read_bounded_response_text(resp, 64 * 1024).await;
+            let body: Option<Value> = serde_json::from_str(&raw).ok();
             let detail = body
                 .as_ref()
                 .and_then(|b| b.get("detail"))
@@ -338,7 +328,7 @@ impl BatchFeedClient {
             });
         }
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_bounded_response_text(resp, 64 * 1024).await;
             return Err(FeedError::Http {
                 status: status.as_u16(),
                 message: text,
@@ -347,9 +337,8 @@ impl BatchFeedClient {
 
         let received_at_us = now_us();
         let received_at = Utc::now();
-        let body: Value = resp
-            .json()
-            .await
+        let raw = read_bounded_response_text(resp, 8 * 1024 * 1024).await;
+        let body: Value = serde_json::from_str(&raw)
             .map_err(|e| FeedError::SchemaInvalid(format!("batch JSON: {e}")))?;
 
         let mut events = Vec::new();

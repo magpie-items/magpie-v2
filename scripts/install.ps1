@@ -1,7 +1,8 @@
 # Verified installer for Magpie v2 on Windows x86_64.
-# Always verifies SHA-256 against SHA256SUMS.txt before extracting or installing.
+# Always verifies SHA-256 against SHA256SUMS.txt, extracts only the expected binary entry
+# without full-archive Zip Slip exposure, and verifies --version before replacing the binary.
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Repo = "magpie-items/magpie-v2"
 $AssetSuffix = "windows-x86_64"
@@ -31,7 +32,7 @@ if ($Version -eq "latest") {
     $Tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
 }
 
-if ($Tag -notmatch '^v[A-Za-z0-9._-]+$' -or $Tag.Contains('..')) {
+if ($Tag -notmatch '^v[A-Za-z0-9._-]+\z' -or $Tag.Contains('..')) {
     throw "Invalid release tag '$Tag'."
 }
 
@@ -42,6 +43,7 @@ $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("magpie-v2-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
+$StagedDst = $null
 try {
     $ArchivePath = Join-Path $TmpDir $Archive
     $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
@@ -69,20 +71,60 @@ try {
     }
     Write-Host "SHA-256 verified ($ActualSha)."
 
-    $UnpackDir = Join-Path $TmpDir "unpack"
-    Expand-Archive -Path $ArchivePath -DestinationPath $UnpackDir -Force
-    $BinSrc = Join-Path (Join-Path $UnpackDir $ArchiveBasename) "magpie-v2.exe"
-    if (-not (Test-Path -Path $BinSrc -PathType Leaf)) {
-        throw "Expected $ArchiveBasename\magpie-v2.exe inside release archive."
+    # Extract ONLY the exact expected binary member via ZipFile (never Expand-Archive over arbitrary entries).
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $ExpectedEntryA = "$ArchiveBasename/magpie-v2.exe"
+    $ExpectedEntryB = "$ArchiveBasename\magpie-v2.exe"
+    $BinSrc = Join-Path $TmpDir "magpie-v2.exe"
+    $Zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $Entry = $Zip.Entries | Where-Object { $_.FullName -eq $ExpectedEntryA -or $_.FullName -eq $ExpectedEntryB } | Select-Object -First 1
+        if (-not $Entry) {
+            throw "Expected $ExpectedEntryA inside release archive."
+        }
+        $InStream = $Entry.Open()
+        $OutStream = [System.IO.File]::Open($BinSrc, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $InStream.CopyTo($OutStream)
+        }
+        finally {
+            $OutStream.Dispose()
+            $InStream.Dispose()
+        }
     }
-    $BinItem = Get-Item -Path $BinSrc
-    if (($BinItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Refusing symlink/reparse point binary inside release archive."
+    finally {
+        $Zip.Dispose()
     }
 
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    if (Test-Path -Path $InstallDir) {
+        $DirItem = Get-Item -Path $InstallDir
+        if (($DirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $DirItem.PSIsContainer) {
+            throw "Refusing symlink/reparse point or non-directory at $InstallDir."
+        }
+    } else {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    }
+
     $BinDst = Join-Path $InstallDir "magpie-v2.exe"
-    Copy-Item -Path $BinSrc -Destination $BinDst -Force
+    if (Test-Path -Path $BinDst) {
+        $DstItem = Get-Item -Path $BinDst
+        if (($DstItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or $DstItem.PSIsContainer) {
+            throw "Refusing to overwrite symlink/reparse point or directory at $BinDst."
+        }
+    }
+
+    $StagedDst = Join-Path $InstallDir ("magpie-v2.tmp-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
+    Copy-Item -Path $BinSrc -Destination $StagedDst -Force
+    $VerOut = & $StagedDst --version
+    if ($LASTEXITCODE -ne 0) {
+        throw "Staged binary failed --version check (exit $LASTEXITCODE)."
+    }
+    $ExpectedVer = $Tag.Substring(1)
+    if ("$VerOut" -notlike "*$ExpectedVer*") {
+        throw "Staged binary version '$VerOut' does not match expected '$ExpectedVer'."
+    }
+    Move-Item -Path $StagedDst -Destination $BinDst -Force
+    $StagedDst = $null
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $Parts = if ($UserPath) { $UserPath.Split(";") } else { @() }
@@ -94,12 +136,15 @@ try {
 
     Write-Host ""
     Write-Host "Installed magpie-v2 to $BinDst"
-    & $BinDst --version
+    Write-Host "$VerOut"
     Write-Host ""
     Write-Host "Next step - launch browser GUI setup:"
-    Write-Host "  `"$BinDst`" --setup"
+    Write-Host "  & `"$BinDst`" --setup"
 }
 finally {
+    if ($StagedDst -and (Test-Path -Path $StagedDst)) {
+        Remove-Item -Path $StagedDst -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -Path $TmpDir) {
         Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }

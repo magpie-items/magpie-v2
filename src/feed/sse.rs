@@ -11,8 +11,8 @@
 //!   `410 cursor_expired`, `429 Retry-After`, `401/403` fail-closed, and `404/405` -> `FeedError::SseUnsupported`.
 
 use crate::feed::{
-    build_http_client, normalize_feed_event, now_us, parse_retry_after_header, FeedError,
-    FeedMessage, FeedTransport,
+    build_http_client, normalize_feed_event, now_us, parse_retry_after_header,
+    resolve_same_origin_feed_url, FeedError, FeedMessage, FeedTransport,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -27,22 +27,19 @@ pub const MAX_SSE_LINE_BYTES: usize = 1_048_576; // 1 MiB cap
 pub const SSE_IDLE_TIMEOUT_SECS: u64 = 45;
 
 pub struct SseFeedClient {
-    base_url: Url,
+    endpoint_url: Url,
     bearer_token: String,
-    sse_path: String,
     http: reqwest::Client,
     read_timeout: Duration,
 }
 
 impl SseFeedClient {
     pub fn new(base_url: &str, bearer_token: &str, sse_path: &str) -> Result<Self, FeedError> {
-        let base_url =
-            Url::parse(base_url).map_err(|e| FeedError::SchemaInvalid(format!("base_url: {e}")))?;
+        let endpoint_url = resolve_same_origin_feed_url(base_url, sse_path)?;
         let http = build_http_client(None)?;
         Ok(Self {
-            base_url,
+            endpoint_url,
             bearer_token: bearer_token.to_string(),
-            sse_path: sse_path.to_string(),
             http,
             read_timeout: Duration::from_secs(SSE_IDLE_TIMEOUT_SECS),
         })
@@ -67,10 +64,7 @@ impl SseFeedClient {
         cursors: &HashMap<String, String>,
         omit_search_ids: bool,
     ) -> Result<Url, FeedError> {
-        let mut url = self
-            .base_url
-            .join(&self.sse_path)
-            .map_err(|e| FeedError::SchemaInvalid(format!("sse_path: {e}")))?;
+        let mut url = self.endpoint_url.clone();
         let search_ids_param = (!omit_search_ids && !search_ids.is_empty()).then(|| {
             search_ids
                 .iter()
@@ -448,7 +442,7 @@ impl SseFeedClient {
                 // Decode complete line as UTF-8 ONLY after newline boundary
                 let line = String::from_utf8_lossy(&line_bytes);
 
-                if let Some(frame) = parser.feed_line(&line) {
+                if let Some(frame) = parser.feed_line_checked(&line)? {
                     let received_at_us = now_us();
                     let received_at = Utc::now();
                     match frame {
@@ -921,27 +915,34 @@ pub struct SseFrameParser {
     event_type: Option<String>,
     id: Option<String>,
     data_lines: Vec<String>,
+    data_bytes: usize,
 }
 
 impl SseFrameParser {
     pub fn feed_line(&mut self, line: &str) -> Option<SseFrame> {
+        self.feed_line_checked(line).ok().flatten()
+    }
+
+    /// Parses one SSE line while enforcing the cumulative `MAX_SSE_LINE_BYTES` (1 MiB) event cap.
+    pub fn feed_line_checked(&mut self, line: &str) -> Result<Option<SseFrame>, FeedError> {
         if line.is_empty() {
-            // ALWAYS clear `id` and `event_type` on blank lines so stale ids never leak
+            // ALWAYS clear `id`, `event_type`, and byte counter on blank lines so stale state never leaks
             let ev_type = self.event_type.take();
             let id = self.id.take();
+            self.data_bytes = 0;
             if self.data_lines.is_empty() && ev_type.is_none() {
-                return id.map(SseFrame::IdUpdate);
+                return Ok(id.map(SseFrame::IdUpdate));
             }
             let data = self.data_lines.join("\n");
             self.data_lines.clear();
-            return Some(SseFrame::Event {
+            return Ok(Some(SseFrame::Event {
                 event_type: ev_type,
                 data,
                 id,
-            });
+            }));
         }
         if let Some(comment) = line.strip_prefix(':') {
-            return Some(SseFrame::Comment(comment.trim().to_string()));
+            return Ok(Some(SseFrame::Comment(comment.trim().to_string())));
         }
         let (field, raw_value) = match line.split_once(':') {
             Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
@@ -949,11 +950,25 @@ impl SseFrameParser {
         };
         match field {
             "event" => self.event_type = Some(raw_value.to_string()),
-            "data" => self.data_lines.push(raw_value.to_string()),
+            "data" => {
+                let added = raw_value.len().saturating_add(1);
+                let next_bytes = self.data_bytes.saturating_add(added);
+                if next_bytes > MAX_SSE_LINE_BYTES {
+                    self.event_type = None;
+                    self.id = None;
+                    self.data_lines.clear();
+                    self.data_bytes = 0;
+                    return Err(FeedError::SchemaInvalid(
+                        "sse_event_exceeded_1mib_cap".to_string(),
+                    ));
+                }
+                self.data_bytes = next_bytes;
+                self.data_lines.push(raw_value.to_string());
+            }
             "id" if !raw_value.contains('\0') => self.id = Some(raw_value.to_string()),
             _ => {}
         }
-        None
+        Ok(None)
     }
 }
 

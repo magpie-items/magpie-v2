@@ -269,19 +269,6 @@ pub fn tool_definitions() -> Value {
             "annotations": tool_annotations(false, false, true)
         },
         {
-            "name": "magpie_clear_panic",
-            "description": "Clear an active Panic stop (engine remains disarmed until explicitly armed). Requires confirm=true.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "confirm": { "type": "boolean", "const": true, "description": "Must be true to clear Panic stop." }
-                },
-                "required": ["confirm"],
-                "additionalProperties": false
-            },
-            "annotations": tool_annotations(false, false, true)
-        },
-        {
             "name": "magpie_disarm",
             "description": "Disarm the engine immediately and bump the arm epoch so in-flight automation stops before clicking.",
             "inputSchema": {
@@ -373,19 +360,6 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             },
             "annotations": tool_annotations(false, false, true)
-        },
-        {
-            "name": "magpie_clear_cooldown",
-            "description": "Clear an active Vinted HTTP 429 rate-limit cooldown and reset consecutive failure counter. Requires confirm=true.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "confirm": { "type": "boolean", "const": true, "description": "Must be true to clear cooldown." }
-                },
-                "required": ["confirm"],
-                "additionalProperties": false
-            },
-            "annotations": tool_annotations(false, false, true)
         }
     ])
 }
@@ -404,12 +378,6 @@ struct LimitArgs {
 #[serde(deny_unknown_fields)]
 struct ReasonArgs {
     reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfirmArgs {
-    confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -595,19 +563,6 @@ async fn dispatch_tool_call(
                 "reason": reason
             })))
         }
-        "magpie_clear_panic" => {
-            let parsed: ConfirmArgs = parse_args(args).map_err(|e| (-32602, e))?;
-            if !parsed.confirm {
-                return Ok(tool_err("confirm_true_required"));
-            }
-            orch.clear_panic();
-            let snap = orch.snapshot();
-            Ok(tool_ok(json!({
-                "ok": true,
-                "panic_active": snap.panic_active,
-                "armed": snap.armed
-            })))
-        }
         "magpie_disarm" => {
             let parsed: ReasonArgs = parse_args(args).map_err(|e| (-32602, e))?;
             let reason = parsed
@@ -696,16 +651,6 @@ async fn dispatch_tool_call(
                     "hard_ceilings": RuntimeLimits::hard_ceilings_json()
                 }))),
                 Err(err) => Ok(tool_err(err)),
-            }
-        }
-        "magpie_clear_cooldown" => {
-            let parsed: ConfirmArgs = parse_args(args).map_err(|e| (-32602, e))?;
-            if !parsed.confirm {
-                return Ok(tool_err("confirm_true_required"));
-            }
-            match orch.clear_cooldown() {
-                Ok(()) => Ok(tool_ok(json!({ "ok": true }))),
-                Err(e) => Ok(tool_err(e)),
             }
         }
         _ => Err((-32602, format!("unknown_tool: {name}"))),
@@ -1090,10 +1035,10 @@ mod tests {
     }
 
     #[test]
-    fn tool_catalog_contains_17_tools_and_excludes_human_only_actions() {
+    fn tool_catalog_contains_15_tools_and_excludes_human_only_actions() {
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 17);
+        assert_eq!(arr.len(), 15);
         let names: Vec<&str> = arr
             .iter()
             .map(|t| t["name"].as_str().unwrap())
@@ -1101,5 +1046,7 @@ mod tests {
         assert!(!names.iter().any(|n| n.contains("approve")));
         assert!(!names.iter().any(|n| n.contains("reconcile")));
         assert!(!names.iter().any(|n| n.contains("push_reselling")));
+        assert!(!names.iter().any(|n| n == &"magpie_clear_panic"));
+        assert!(!names.iter().any(|n| n == &"magpie_clear_cooldown"));
     }
 }

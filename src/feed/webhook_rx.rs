@@ -5,8 +5,10 @@
 //! Magpie v2 directly with sub-millisecond local ingestion.
 
 use crate::feed::{normalize_feed_event, now_us, FeedMessage, FeedTransport};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use chrono::Utc;
@@ -14,10 +16,22 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
+const MAX_WEBHOOK_ITEMS: usize = 200;
+
 #[derive(Clone)]
 pub struct WebhookRxState {
     shared_secret: Arc<Vec<u8>>,
     tx: tokio::sync::mpsc::Sender<FeedMessage>,
+}
+
+fn is_loopback_webhook_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|name| {
+        h == *name
+            || h.strip_prefix(&format!("{name}:"))
+                .map(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false)
+    })
 }
 
 impl WebhookRxState {
@@ -49,9 +63,50 @@ impl WebhookRxState {
     }
 }
 
+async fn webhook_security_middleware(
+    State(state): State<WebhookRxState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.headers().contains_key("origin") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "origin_forbidden" })),
+        )
+            .into_response();
+    }
+    if let Some(host_hdr) = req.headers().get("host") {
+        let ok = host_hdr
+            .to_str()
+            .ok()
+            .map(is_loopback_webhook_host)
+            .unwrap_or(false);
+        if !ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "host_not_loopback" })),
+            )
+                .into_response();
+        }
+    }
+    if !state.verify_secret(req.headers()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid_secret" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 pub fn webhook_router(state: WebhookRxState) -> Router {
     Router::new()
         .route("/webhook", post(handle_webhook))
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            webhook_security_middleware,
+        ))
         .with_state(state)
 }
 
@@ -74,20 +129,26 @@ async fn handle_webhook(
         Ok(event) => {
             let event_id = event.event_id.clone();
             let item_count = event.items.len();
-            if state.tx.send(FeedMessage::Event(event)).await.is_err() {
+            if item_count > MAX_WEBHOOK_ITEMS {
                 return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "ok": false, "error": "engine_unavailable" })),
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "too_many_webhook_items" })),
                 );
             }
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "ok": true,
-                    "event_id": event_id,
-                    "items": item_count
-                })),
-            )
+            match state.tx.try_send(FeedMessage::Event(event)) {
+                Ok(()) => (
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "ok": true,
+                        "event_id": event_id,
+                        "items": item_count
+                    })),
+                ),
+                Err(_) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "ok": false, "error": "engine_unavailable" })),
+                ),
+            }
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,

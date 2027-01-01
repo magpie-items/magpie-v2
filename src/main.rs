@@ -483,9 +483,9 @@ async fn main() -> Result<()> {
     );
 
     let chrome = ChromeProcess::connect_or_launch(&config.browser).await?;
-    if store.count_unsettled_payments().unwrap_or(0) > 0 {
+    if !matches!(store.count_unsettled_payments(), Ok(0)) {
         chrome.set_keep_open(true);
-        tracing::warn!("unsettled payments present on startup; buying locked until reconciled");
+        tracing::warn!("unsettled payments present (or unverified) on startup; buying locked until reconciled");
     }
     let cdp = CdpClient::connect(&chrome.ws_url).await?;
     let mut cdp_disconnect_rx = cdp.subscribe_disconnect();

@@ -588,15 +588,42 @@ struct ExportQuery {
 }
 
 fn csv_escape_cell(raw: &str) -> String {
-    let safe = if matches!(
-        raw.as_bytes().first(),
-        Some(b'=') | Some(b'+') | Some(b'-') | Some(b'@') | Some(b'\t') | Some(b'\r')
-    ) {
+    let first_b = raw.as_bytes().first().copied();
+    let trimmed_b = raw
+        .trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+        .as_bytes()
+        .first()
+        .copied();
+    let has_delim_formula = raw
+        .split([';', '\t'])
+        .skip(1)
+        .any(|seg| {
+            matches!(
+                seg.trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+                    .as_bytes()
+                    .first(),
+                Some(b'=') | Some(b'+') | Some(b'-') | Some(b'@')
+            )
+        });
+    let dangerous = matches!(
+        first_b,
+        Some(b'=') | Some(b'+') | Some(b'-') | Some(b'@') | Some(b'\t') | Some(b'\r') | Some(b'\n')
+    ) || matches!(
+        trimmed_b,
+        Some(b'=') | Some(b'+') | Some(b'-') | Some(b'@')
+    ) || has_delim_formula;
+    let safe = if dangerous {
         format!("'{raw}")
     } else {
         raw.to_string()
     };
-    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+    if safe.contains(',')
+        || safe.contains(';')
+        || safe.contains('\t')
+        || safe.contains('"')
+        || safe.contains('\n')
+        || safe.contains('\r')
+    {
         format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
         safe
@@ -1008,7 +1035,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <div class="card"><div class="label">Feed &amp; Synced Searches</div><div class="val" id="st-transport">—</div></div>
     <div class="card"><div class="label">Local Profile &amp; Tabs</div><div class="val" id="st-tabs">—</div></div>
     <div class="card"><div class="label">Active Reserves</div><div class="val" id="st-holds">—</div></div>
-    <div class="card"><div class="label">Daily Spend</div><div class="val" id="st-spend">—</div></div>
+    <div class="card"><div class="label">Daily Spend (Primary Cur / Global Count)</div><div class="val" id="st-spend">—</div></div>
     <div class="card"><div class="label">Hourly Checkouts</div><div class="val" id="st-hourly">—</div></div>
     <div class="card"><div class="label">429 Cooldown</div><div class="val" id="st-cool">—</div></div>
   </div>
@@ -1084,14 +1111,7 @@ async function initTokenFromSessionOrFragment() {
       updateAuthBar();
       return;
     }
-    const m = hash.match(/(?:^#|&)token=([^&]+)/);
-    if (m && m[1]) {
-      UI_TOKEN = decodeURIComponent(m[1]).trim();
-      sessionStorage.setItem("magpie_ui_token", UI_TOKEN);
-      history.replaceState(null, "", window.location.pathname + window.location.search);
-    } else {
-      UI_TOKEN = (sessionStorage.getItem("magpie_ui_token") || "").trim();
-    }
+    UI_TOKEN = (sessionStorage.getItem("magpie_ui_token") || "").trim();
   } catch {}
   updateAuthBar();
 }
@@ -1191,12 +1211,23 @@ function playThreeDsChime() {
 async function api(path, method="GET", body=null, silent=false) {
   const headers = { "X-Magpie-UI-Token": UI_TOKEN };
   if (body) headers["Content-Type"] = "application/json";
-  const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
-  const data = await res.json();
-  if (!silent) {
-    showError(res.ok ? "" : (data.error || `HTTP ${res.status}`));
+  try {
+    const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = { ok: false, error: `Invalid JSON (HTTP ${res.status})` };
+    }
+    if (!silent) {
+      showError(res.ok ? "" : ((data && data.error) || `HTTP ${res.status}`));
+    }
+    return { ok: res.ok, status: res.status, data };
+  } catch (err) {
+    const msg = `Connection error: ${err && err.message ? err.message : "daemon unreachable"}`;
+    if (!silent) showError(msg);
+    return { ok: false, status: 0, data: { ok: false, error: msg } };
   }
-  return { ok: res.ok, status: res.status, data };
 }
 
 document.getElementById("btn-err-dismiss").addEventListener("click", () => showError(""));
@@ -1323,9 +1354,27 @@ async function refresh() {
     api("/api/latency", "GET", null, true),
     api("/api/attempts", "GET", null, true)
   ]);
+  if (!stRes.ok || !stRes.data || typeof stRes.data.armed !== "boolean" || !stRes.data.daily_usage) {
+    const armedNode = document.getElementById("st-armed");
+    armedNode.replaceChildren();
+    armedNode.appendChild(el("span", "STATUS UNKNOWN", "pill bad"));
+    if (stRes.status === 401 || stRes.status === 403) {
+      const statusEl = document.getElementById("auth-status");
+      statusEl.textContent = "Locked — re-unlock required (HTTP " + stRes.status + ")";
+      statusEl.style.color = "var(--red)";
+      if (eventSource) {
+        try { eventSource.close(); } catch {}
+        eventSource = null;
+      }
+      showError("Control UI session unauthorized — unlock again with token from .magpie-v2-api.token. Daemon state is unknown.");
+    } else {
+      showError((stRes.data && stRes.data.error) || `Status refresh failed (HTTP ${stRes.status}). Daemon state is unknown.`);
+    }
+    return;
+  }
   const st = stRes.data;
-  const lat = latRes.data;
-  const att = attRes.data;
+  const lat = (latRes.ok && latRes.data) ? latRes.data : { stages: [] };
+  const att = (attRes.ok && attRes.data) ? attRes.data : { attempts: [] };
 
   document.getElementById("meta").textContent = `v${st.tool_version} · profile ${st.active_profile} (127.0.0.1:${st.debug_port}) · 3DS ${st.three_ds_action} · MCP ${st.mcp_enabled ? "ON" : "OFF"} · markets: ${(st.markets||[]).join(",")}`;
 
@@ -1467,9 +1516,18 @@ async function refresh() {
       const bFocus = el("button", "Focus Tab", "primary");
       bFocus.style.marginRight = "6px";
       bFocus.addEventListener("click", async () => { await api(`/api/holds/${encodeURIComponent(h.attempt_id)}/focus`, "POST"); refresh(); });
+      const bPaid = el("button", "Record Paid");
+      bPaid.style.marginRight = "6px";
+      bPaid.addEventListener("click", async () => {
+        const payload = { confirmed_paid: true };
+        if (h.total_minor != null && h.total_minor > 0) payload.final_total_minor = h.total_minor;
+        await api(`/api/reconcile/${encodeURIComponent(h.attempt_id)}`, "POST", payload);
+        refresh();
+      });
       const bRel = el("button", "Release / Close");
       bRel.addEventListener("click", async () => { await api(`/api/holds/${encodeURIComponent(h.attempt_id)}/release`, "POST"); refresh(); });
       btns.appendChild(bFocus);
+      btns.appendChild(bPaid);
       btns.appendChild(bRel);
       row.appendChild(btns);
       wrap.appendChild(row);
@@ -1534,6 +1592,15 @@ async function refresh() {
       bNot.addEventListener("click", async () => { await api(`/api/reconcile/${encodeURIComponent(a.attempt_id)}`, "POST", { confirmed_paid: false }); refresh(); });
       actTd.appendChild(bPaid);
       actTd.appendChild(bNot);
+    } else if (a.mode === "fast_hold" && (a.state === "held" || a.state === "released")) {
+      const bPaid = el("button", "Record Paid");
+      bPaid.addEventListener("click", async () => {
+        const payload = { confirmed_paid: true };
+        if (a.final_total_minor != null && a.final_total_minor > 0) payload.final_total_minor = a.final_total_minor;
+        await api(`/api/reconcile/${encodeURIComponent(a.attempt_id)}`, "POST", payload);
+        refresh();
+      });
+      actTd.appendChild(bPaid);
     }
     tr.appendChild(actTd);
     attBody.appendChild(tr);

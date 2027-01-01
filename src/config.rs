@@ -767,11 +767,34 @@ pub fn write_secure_token_file(path: &Path, token: &str) -> Result<(), ConfigErr
             )));
         }
     }
-    let parent = path
+    let parent: PathBuf = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let _ = fs::create_dir_all(parent);
+        .unwrap_or_else(|| Path::new("."))
+        .components()
+        .collect();
+    if let Ok(meta) = fs::symlink_metadata(&parent) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(ConfigError::Validation(format!(
+                "refusing to write API/MCP token in non-directory/symlink {}",
+                parent.display()
+            )));
+        }
+    }
+    fs::create_dir_all(&parent).map_err(|source| ConfigError::Io {
+        path: parent.display().to_string(),
+        source,
+    })?;
+    let parent_meta = fs::symlink_metadata(&parent).map_err(|source| ConfigError::Io {
+        path: parent.display().to_string(),
+        source,
+    })?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(ConfigError::Validation(format!(
+            "refusing to write API/MCP token in non-directory/symlink {}",
+            parent.display()
+        )));
+    }
     let tmp_path = parent.join(format!(".magpie-token-{}.tmp", uuid::Uuid::new_v4()));
     #[cfg(unix)]
     {
@@ -958,7 +981,7 @@ pub fn write_secure_config(path: &Path, cfg: &AppConfig) -> Result<(), ConfigErr
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim();
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -968,18 +991,100 @@ fn is_loopback_host(host: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn resolve_relative_to_dir(base_dir: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn canonical_path_key(path: &Path) -> String {
+    let canon = canonicalize_path_best_effort(path);
+    let s = canon.to_string_lossy().into_owned();
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        s
+    }
+}
+
 impl AppConfig {
-    /// Load config from disk (enforcing Unix 0600 permissions) and apply env overrides.
+    /// Load config from disk (refusing symlinks, enforcing Unix 0600 permissions on the open FD,
+    /// resolving relative paths against the config file's directory) and apply env overrides.
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
-        enforce_owner_only_permissions(path)?;
-        let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        use std::io::Read;
+        let sym_meta = fs::symlink_metadata(path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return Err(ConfigError::Validation(format!(
+                "config file {} must be a regular non-symlink file",
+                path.display()
+            )));
+        }
+        let mut file = fs::File::open(path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let fd_meta = file.metadata().map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if !fd_meta.file_type().is_file() {
+            return Err(ConfigError::Validation(format!(
+                "config file {} must be a regular non-symlink file",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if sym_meta.dev() != fd_meta.dev() || sym_meta.ino() != fd_meta.ino() {
+                return Err(ConfigError::Validation(format!(
+                    "config file {} changed concurrently while opening",
+                    path.display()
+                )));
+            }
+            let mode = fd_meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(ConfigError::InsecurePermissions { mode });
+            }
+        }
+        let mut raw = String::new();
+        file.read_to_string(&mut raw).map_err(|source| ConfigError::Io {
             path: path.display().to_string(),
             source,
         })?;
         let mut cfg: AppConfig = serde_json::from_str(&raw)?;
+        let config_dir = canonicalize_path_best_effort(path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        cfg.resolve_relative_paths(&config_dir);
         cfg.apply_env_overrides();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Resolves relative storage, browser profile, and token paths against `base_dir` so
+    /// invoking `magpie-v2 --config /path/to/config.json` from any CWD uses the same state.
+    pub fn resolve_relative_paths(&mut self, base_dir: &Path) {
+        self.storage.db_path = resolve_relative_to_dir(base_dir, &self.storage.db_path);
+        self.browser.user_data_dir = resolve_relative_to_dir(base_dir, &self.browser.user_data_dir);
+        for prof in self.browser.profiles.values_mut() {
+            prof.user_data_dir = resolve_relative_to_dir(base_dir, &prof.user_data_dir);
+        }
+        if let Some(p) = &self.ui.token_file {
+            self.ui.token_file = Some(resolve_relative_to_dir(base_dir, p));
+        }
+        if let Some(p) = &self.ui.mcp_token_file {
+            self.ui.mcp_token_file = Some(resolve_relative_to_dir(base_dir, p));
+        }
     }
 
     pub fn apply_env_overrides(&mut self) {
@@ -1114,6 +1219,19 @@ impl AppConfig {
                 "feed.bearer_token (or MAGPIE_FEED_TOKEN) is required".to_string(),
             ));
         }
+        for (label, path) in [
+            ("feed.sse_path", self.feed.sse_path.as_str()),
+            ("feed.batch_path", self.feed.batch_path.as_str()),
+            ("feed.discovery_path", self.feed.discovery_path.as_str()),
+            (
+                "feed.reselling_import_path",
+                self.feed.reselling_import_path.as_str(),
+            ),
+        ] {
+            crate::feed::resolve_same_origin_feed_url(&self.feed.base_url, path).map_err(|e| {
+                ConfigError::Validation(format!("{label} invalid: {e}"))
+            })?;
+        }
         if self.feed.long_poll_seconds > 120 {
             return Err(ConfigError::Validation(
                 "feed.long_poll_seconds must be <= 120".to_string(),
@@ -1223,7 +1341,7 @@ impl AppConfig {
         let mcp_tok_path = resolve_mcp_token_path(self);
         validate_token_file_path(&ui_tok_path, &self.storage.db_path)?;
         validate_token_file_path(&mcp_tok_path, &self.storage.db_path)?;
-        if ui_tok_path == mcp_tok_path {
+        if canonical_path_key(&ui_tok_path) == canonical_path_key(&mcp_tok_path) {
             return Err(ConfigError::Validation(
                 "ui.token_file and ui.mcp_token_file must be distinct files".to_string(),
             ));

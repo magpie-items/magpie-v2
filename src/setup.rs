@@ -382,29 +382,46 @@ pub fn write_ephemeral_ui_launcher(
 }
 
 /// Opens a local file path in the user's default browser without passing any secret in argv.
+/// Canonicalizes the path, guards options with `--` on macOS, and resolves the absolute
+/// `%SystemRoot%\System32\rundll32.exe` path on Windows to prevent current-directory hijacking.
 pub fn open_path_in_browser(path: &Path) -> Result<(), String> {
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("failed to canonicalize launcher path {}: {e}", path.display()))?;
     #[cfg(target_os = "macos")]
     let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(path);
+        let mut c = Command::new("/usr/bin/open");
+        c.arg("--").arg(&canon);
         c
     };
     #[cfg(target_os = "linux")]
     let mut cmd = {
         let mut c = Command::new("xdg-open");
-        c.arg(path);
+        c.arg(&canon);
         c
     };
     #[cfg(windows)]
     let mut cmd = {
-        // Use rundll32 directly (never cmd.exe) so path characters like `&` or `(` are never parsed by a shell.
-        let mut c = Command::new("rundll32.exe");
-        c.arg("url.dll,FileProtocolHandler").arg(path);
+        // Resolve absolute %SystemRoot%\System32\rundll32.exe (never unqualified name or cmd.exe).
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .ok_or_else(|| "SystemRoot environment variable is unavailable".to_string())?;
+        let rundll = sys_root.join("System32").join("rundll32.exe");
+        let meta = fs::symlink_metadata(&rundll)
+            .map_err(|e| format!("cannot inspect {}: {e}", rundll.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular browser helper {}",
+                rundll.display()
+            ));
+        }
+        let mut c = Command::new(&rundll);
+        c.arg("url.dll,FileProtocolHandler").arg(&canon);
         c
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
-        let _ = path;
+        let _ = canon;
         return Err("browser launch is unsupported on this OS".to_string());
     }
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -503,6 +520,8 @@ pub async fn run_interactive_setup(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_VINOTIFY_BASE_URL.to_string());
+    crate::feed::resolve_same_origin_feed_url(&env_url, DEFAULT_DISCOVERY_PATH)
+        .map_err(|e| anyhow::anyhow!("invalid MAGPIE_FEED_URL '{env_url}': {e}"))?;
     let env_token = std::env::var("MAGPIE_FEED_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -651,11 +670,13 @@ pub async fn run_interactive_setup(
     )?;
     let title_exclude_all = parse_exclude_words(&raw_excl, &default_excludes);
 
-    let base_dir = config_path
+    let abs_config_path = resolve_absolute_path(config_path);
+    let base_dir = abs_config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let user_data_dir = user_data_dir_override
+        .map(|p| resolve_absolute_path(&p))
         .unwrap_or_else(|| base_dir.join(".magpie-v2-chrome-profile"));
     let db_path = base_dir.join("magpie-v2.sqlite3");
     let debug_port = cdp_port_override.unwrap_or(9222);
@@ -719,6 +740,16 @@ pub async fn run_interactive_setup(
                 (Some(prof), Some(item_id)) => {
                     let (store, _lock) = Store::open_locked(&config.storage.db_path)
                         .context("failed to lock database for doctor")?;
+                    match store.count_unsettled_payments() {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            println!("Refusing doctor: {n} unsettled payment(s) require reconciliation first.");
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            bail!("refusing doctor: failed to verify unsettled payments ({e})");
+                        }
+                    }
                     let report = run_doctor(
                         &cdp,
                         prof,

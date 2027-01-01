@@ -663,6 +663,61 @@ fn is_allowed_feed_url(url: &Url) -> bool {
     }
 }
 
+/// Validates that `base_url` is HTTPS (or loopback HTTP) and that `path` is a same-origin
+/// relative path starting with `/` (never `//` or an absolute URL overriding scheme/host).
+pub fn resolve_same_origin_feed_url(base_url: &str, path: &str) -> Result<Url, FeedError> {
+    let parsed_base = Url::parse(base_url.trim())
+        .map_err(|e| FeedError::SchemaInvalid(format!("base_url: {e}")))?;
+    if !is_allowed_feed_url(&parsed_base) {
+        return Err(FeedError::SchemaInvalid(
+            "base_url must use https (http is allowed only for loopback)".to_string(),
+        ));
+    }
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty()
+        || !trimmed_path.starts_with('/')
+        || trimmed_path.starts_with("//")
+        || trimmed_path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+    {
+        return Err(FeedError::SchemaInvalid(
+            "feed path must be a clean same-origin path starting with '/'".to_string(),
+        ));
+    }
+    let url = parsed_base
+        .join(trimmed_path)
+        .map_err(|e| FeedError::SchemaInvalid(format!("feed path: {e}")))?;
+    if url.origin() != parsed_base.origin() || !is_allowed_feed_url(&url) {
+        return Err(FeedError::SchemaInvalid(
+            "feed path must stay on the same origin as base_url".to_string(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Reads at most `max_bytes` from an HTTP response body (preventing unbounded OOM on hostile error bodies).
+pub(crate) async fn read_bounded_response_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 /// POSTs purchased orders to an optional Vinotify Reselling V3 import endpoint.
 ///
 /// Validates `base_url` as HTTPS or loopback HTTP, prevents cross-origin path overrides
@@ -674,27 +729,7 @@ pub async fn push_orders_to_reselling_v3(
     import_path: &str,
     orders: &[serde_json::Value],
 ) -> Result<serde_json::Value, FeedError> {
-    let parsed_base = Url::parse(base_url.trim())
-        .map_err(|e| FeedError::SchemaInvalid(format!("base_url: {e}")))?;
-    if !is_allowed_feed_url(&parsed_base) {
-        return Err(FeedError::SchemaInvalid(
-            "base_url must use https (http is allowed only for loopback)".to_string(),
-        ));
-    }
-    let trimmed_path = import_path.trim();
-    if trimmed_path.is_empty() {
-        return Err(FeedError::SchemaInvalid(
-            "import_path cannot be empty".to_string(),
-        ));
-    }
-    let url = parsed_base
-        .join(trimmed_path)
-        .map_err(|e| FeedError::SchemaInvalid(format!("import_path: {e}")))?;
-    if url.origin() != parsed_base.origin() || !is_allowed_feed_url(&url) {
-        return Err(FeedError::SchemaInvalid(
-            "import_path must stay on the same origin as base_url".to_string(),
-        ));
-    }
+    let url = resolve_same_origin_feed_url(base_url, import_path)?;
 
     let http = build_http_client(Some(15))?;
     let payload = ResellingOrderExportPayload {
@@ -730,13 +765,14 @@ pub async fn push_orders_to_reselling_v3(
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
-        let body: Option<Value> = resp.json().await.ok();
+        let raw = read_bounded_response_text(resp, 64 * 1024).await;
+        let body: Option<Value> = serde_json::from_str(&raw).ok();
         return Err(FeedError::RateLimited {
             retry_after_secs: parse_retry_after_header(hdr.as_deref(), body.as_ref()),
         });
     }
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_bounded_response_text(resp, 64 * 1024).await;
         return Err(FeedError::Http {
             status: status.as_u16(),
             message: text,
@@ -747,8 +783,8 @@ pub async fn push_orders_to_reselling_v3(
         return Ok(serde_json::json!({ "ok": true }));
     }
 
-    resp.json::<Value>()
-        .await
+    let raw = read_bounded_response_text(resp, 512 * 1024).await;
+    serde_json::from_str::<Value>(&raw)
         .map_err(|e| FeedError::SchemaInvalid(format!("reselling export invalid JSON: {e}")))
 }
 

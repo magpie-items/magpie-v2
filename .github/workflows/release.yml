@@ -29,6 +29,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -77,6 +79,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Resolve release tag
         id: tag
@@ -96,6 +100,13 @@ jobs:
             echo "Invalid release tag format: ${TAG}" >&2
             exit 1
           fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            PKG_VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            if [[ "${TAG}" != "v${PKG_VER}" ]]; then
+              echo "Tag ${TAG} does not match Cargo.toml version v${PKG_VER}" >&2
+              exit 1
+            fi
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust toolchain
@@ -103,11 +114,6 @@ jobs:
         with:
           toolchain: "1.97.1"
           targets: ${{ matrix.target }}
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.asset_suffix }}
 
       - name: Build release binary
         shell: bash
@@ -207,6 +213,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -250,12 +258,12 @@ jobs:
 
           **macOS / Linux:**
           \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.sh | MAGPIE_VERSION=${TAG_NAME} sh
+          curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/${TAG_NAME}/scripts/install.sh | MAGPIE_VERSION=${TAG_NAME} sh
           \`\`\`
 
           **Windows PowerShell:**
           \`\`\`powershell
-          \$env:MAGPIE_VERSION="${TAG_NAME}"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.ps1 | iex
+          \$env:MAGPIE_VERSION="${TAG_NAME}"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/${TAG_NAME}/scripts/install.ps1 | iex
           \`\`\`
 
           ### First Run
@@ -268,15 +276,23 @@ jobs:
 
           **macOS / Linux:**
           \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.sh | MAGPIE_VERSION=${TAG_NAME} sh
+          curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/${TAG_NAME}/scripts/install.sh | MAGPIE_VERSION=${TAG_NAME} sh
           \`\`\`
 
           **Windows PowerShell:**
           \`\`\`powershell
-          \$env:MAGPIE_VERSION="${TAG_NAME}"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.ps1 | iex
+          \$env:MAGPIE_VERSION="${TAG_NAME}"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/${TAG_NAME}/scripts/install.ps1 | iex
           \`\`\`
           EOF
           fi
+
+      - name: Attest release build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/magpie-v2-*.tar.gz
+            release-assets/magpie-v2-*.zip
+            release-assets/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

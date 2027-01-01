@@ -25,8 +25,9 @@ use crate::feed::batch::DiscoveryClient;
 use crate::markets::{extract_listing_id, market_table, MarketRegistry};
 use crate::setup::{
     build_guided_config, format_minor_major, mask_token, open_path_in_browser,
-    parse_exclude_words, parse_major_currency_to_minor, write_ephemeral_ui_launcher,
-    EphemeralLauncherGuard, SetupParams, DEFAULT_DISCOVERY_PATH, DEFAULT_VINOTIFY_BASE_URL,
+    parse_exclude_words, parse_major_currency_to_minor, resolve_absolute_path,
+    write_ephemeral_ui_launcher, EphemeralLauncherGuard, SetupParams, DEFAULT_DISCOVERY_PATH,
+    DEFAULT_VINOTIFY_BASE_URL,
 };
 use crate::store::Store;
 use anyhow::{bail, Context, Result};
@@ -346,6 +347,8 @@ pub async fn run_browser_setup(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_VINOTIFY_BASE_URL.to_string());
+    crate::feed::resolve_same_origin_feed_url(&feed_base_url, DEFAULT_DISCOVERY_PATH)
+        .map_err(|e| anyhow::anyhow!("invalid MAGPIE_FEED_URL '{feed_base_url}': {e}"))?;
     let env_token = std::env::var("MAGPIE_FEED_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -820,15 +823,77 @@ async fn post_save_setup(
         .filter(|s| !s.is_empty())
     {
         Some(p) => {
+            if detect_chrome_binary(None).is_some() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Chrome is already detected automatically; use config.json or MAGPIE_CHROME_PATH to override it."
+                    })),
+                );
+            }
             let candidate = Path::new(p);
-            match fs::metadata(candidate) {
-                Ok(meta) if meta.is_file() => Some(p.to_string()),
+            if !candidate.is_absolute() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Chrome binary path must be an absolute path."
+                    })),
+                );
+            }
+            let allowed_names = [
+                "google chrome",
+                "chromium",
+                "microsoft edge",
+                "brave browser",
+                "chrome",
+                "chrome.exe",
+                "chromium-browser",
+                "google-chrome",
+                "google-chrome-stable",
+                "msedge",
+                "msedge.exe",
+                "brave",
+                "brave.exe",
+            ];
+            let name_ok = candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| allowed_names.contains(&n.to_ascii_lowercase().as_str()))
+                .unwrap_or(false);
+            if !name_ok {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Chrome binary path must point to a Chromium-family browser executable."
+                    })),
+                );
+            }
+            match fs::symlink_metadata(candidate) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if (meta.permissions().mode() & 0o111) == 0 {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "ok": false,
+                                    "error": "Chrome binary path is not executable."
+                                })),
+                            );
+                        }
+                    }
+                    Some(p.to_string())
+                }
                 _ => {
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(json!({
                             "ok": false,
-                            "error": format!("Chrome binary path does not point to a file: {p}")
+                            "error": "Chrome binary path must point to an existing non-symlink file."
                         })),
                     );
                 }
@@ -838,9 +903,8 @@ async fn post_save_setup(
     };
 
     let title_exclude_all = parse_exclude_words(&body.title_exclude_all, &[]);
-    let base_dir = state
-        .opts
-        .config_path
+    let abs_config_path = resolve_absolute_path(&state.opts.config_path);
+    let base_dir = abs_config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -848,6 +912,7 @@ async fn post_save_setup(
         .opts
         .user_data_dir_override
         .clone()
+        .map(|p| resolve_absolute_path(&p))
         .unwrap_or_else(|| base_dir.join(".magpie-v2-chrome-profile"));
     let db_path = base_dir.join("magpie-v2.sqlite3");
     let debug_port = state.opts.cdp_port_override.unwrap_or(9222);
@@ -911,11 +976,17 @@ async fn ensure_setup_browser<'a>(
     guard: &'a mut Option<SetupBrowserSession>,
     cfg: &AppConfig,
 ) -> Result<&'a SetupBrowserSession, String> {
-    let need_connect = match guard.as_ref() {
-        Some(sess) => sess.cdp.is_closed(),
-        None => true,
-    };
-    if need_connect {
+    let mut ready = false;
+    if let Some(sess) = guard.as_mut() {
+        if !sess.cdp.is_closed() {
+            ready = true;
+        } else if let Ok(cdp) = CdpClient::connect(&sess.chrome.ws_url).await {
+            // Preserve existing Chrome process ownership while reconnecting the WebSocket.
+            sess.cdp = cdp;
+            ready = true;
+        }
+    }
+    if !ready {
         let chrome = ChromeProcess::connect_or_launch(&cfg.browser)
             .await
             .map_err(|e| format!("Failed to launch Chrome: {e}"))?;
@@ -1066,14 +1137,26 @@ async fn post_run_doctor(
             );
         }
     };
-    if store.count_unsettled_payments().unwrap_or(0) > 0 {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "ok": false,
-                "error": "Refusing doctor while unsettled payments need reconciliation."
-            })),
-        );
+    match store.count_unsettled_payments() {
+        Ok(0) => {}
+        Ok(n) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("Refusing doctor while {n} unsettled payment(s) need reconciliation.")
+                })),
+            );
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("Refusing doctor: could not verify unsettled payments ({e}).")
+                })),
+            );
+        }
     }
 
     let mut guard = state.browser.lock().await;
@@ -1444,9 +1527,16 @@ function updateCurrencyLabels() {
   const cur = primaryCurrency();
   document.getElementById("lbl-max-item").textContent = `Max item price (${cur})`;
   document.getElementById("lbl-max-checkout").textContent = `Max checkout total incl. shipping & fee (${cur})`;
-  document.getElementById("lbl-max-daily").textContent = `Max daily spend (${cur})`;
-  document.getElementById("selected-markets-hint").textContent = `Selected: ${SELECTED_MARKETS.join(", ")} (${cur})`;
+  document.getElementById("lbl-max-daily").textContent = `Max daily spend per currency (${cur}, resets 00:00 UTC)`;
+  document.getElementById("selected-markets-hint").textContent = `Selected: ${SELECTED_MARKETS.join(", ")} (primary ${cur}; daily order count is global)`;
   document.getElementById("inp-doctor-url").placeholder = `${primaryOrigin()}/items/123456789`;
+}
+
+function markDirty() {
+  if (CONFIG_SAVED) {
+    setStep3Enabled(false);
+    showOk("");
+  }
 }
 
 function renderMarkets() {
@@ -1469,6 +1559,7 @@ function renderMarkets() {
       }
       renderMarkets();
       updateCurrencyLabels();
+      markDirty();
     });
     chips.appendChild(btn);
   }
@@ -1594,8 +1685,14 @@ document.getElementById("btn-add-market").addEventListener("click", () => {
   if (code && !SELECTED_MARKETS.includes(code)) {
     SELECTED_MARKETS.push(code);
     renderMarkets();
+    markDirty();
   }
 });
+
+["token-input", "inp-max-item", "inp-max-checkout", "inp-max-daily", "inp-max-count", "inp-excludes", "inp-chrome-path"].forEach((id) => {
+  document.getElementById(id).addEventListener("input", () => markDirty());
+});
+document.getElementById("chk-env-token").addEventListener("change", () => markDirty());
 
 document.getElementById("btn-test-token").addEventListener("click", async () => {
   showError("");
@@ -1629,7 +1726,13 @@ document.getElementById("btn-save").addEventListener("click", async () => {
   showOk("");
   const useEnv = document.getElementById("chk-env-token").checked;
   const tok = document.getElementById("token-input").value.trim();
-  const countVal = parseInt(document.getElementById("inp-max-count").value, 10);
+  const rawCount = document.getElementById("inp-max-count").value.trim();
+  if (!/^\d+$/.test(rawCount)) {
+    setStep3Enabled(false);
+    showError("Max daily orders must be a whole number (no decimals).");
+    return;
+  }
+  const countVal = Number(rawCount);
   const chromeVal = document.getElementById("inp-chrome-path").value.trim();
   const overwrite = document.getElementById("chk-overwrite").checked;
   const payload = {
@@ -1639,7 +1742,7 @@ document.getElementById("btn-save").addEventListener("click", async () => {
     max_item_price: document.getElementById("inp-max-item").value.trim(),
     max_checkout_total: document.getElementById("inp-max-checkout").value.trim(),
     max_daily_spend: document.getElementById("inp-max-daily").value.trim(),
-    max_daily_count: Number.isFinite(countVal) ? countVal : 0,
+    max_daily_count: Number.isSafeInteger(countVal) ? countVal : 0,
     title_exclude_all: document.getElementById("inp-excludes").value,
     chrome_path: chromeVal || null,
     overwrite,
@@ -1656,6 +1759,7 @@ document.getElementById("btn-save").addEventListener("click", async () => {
     setStep3Enabled(true);
     showOk("config.json saved. Continue to Step 3 below to sign in to Vinted or start Magpie.");
   } else {
+    setStep3Enabled(false);
     box.classList.remove("show");
     if (data.error === "config_exists_confirm_overwrite") {
       document.getElementById("overwrite-wrap").classList.remove("hidden");

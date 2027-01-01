@@ -19,7 +19,7 @@ Magpie v2 is designed around a **fail-closed, 100% local-only** security archite
 - **Exclusive DB runtime lock & `synchronous=FULL` ledger durability:** Startup acquires an exclusive OS-level lock (`<db_path>.lock`) before crash recovery so a second invocation cannot mutate an active `pay_claimed` attempt. SQLite runs in WAL mode with `PRAGMA synchronous = FULL` for power-loss durability.
 - **Profile-verified Chrome attachment & doctor proof binding:** Attaching to an existing Chrome debugger verifies `<user_data_dir>/DevToolsActivePort` matches the active debugger session, and `doctor` proofs are bound per `(profile, market)`.
 - **Prompt-injection & financial-action isolation for MCP:**
-  - Human-only financial operations (`POST /api/approve/{attempt_id}`, `POST /api/reconcile/{attempt_id}`, and `POST /api/orders/push-reselling`) are excluded from MCP AND blocked at HTTP authorization for MCP tokens.
+  - Human-only financial and safety-reset operations (`POST /api/approve/{attempt_id}`, `POST /api/reconcile/{attempt_id}`, `POST /api/orders/push-reselling`, `POST /api/panic/clear`, and `POST /api/cooldown/clear`) are excluded from MCP AND blocked at HTTP authorization for MCP tokens. An AI agent can trigger `magpie_panic_stop` or `magpie_disarm`, but cannot cancel a human stop or 429 cooldown.
   - `ui.mcp_allow_turbo_arm` defaults to `false`, preventing MCP clients from selecting or arming `turbo_auto_pay` unless explicitly opted in alongside `purchase.enable_auto_submit = true` and the `"PAY"` confirmation phrase.
   - `magpie_update_limits` can tighten safety caps or restore them up to the startup `config.json` baseline (while disarmed and with 0 unsettled payments), and can **never** raise limits above the startup `config.json` baseline.
   - Listing titles, URLs, and seller strings returned via MCP are stripped of control and Unicode bidirectional override characters and paired with an explicit untrusted-data notice.
@@ -27,13 +27,13 @@ Magpie v2 is designed around a **fail-closed, 100% local-only** security archite
 
 ### Configuration & Browser Data Protection
 
-- **Owner-only `0600` config enforcement:** Configuration files containing local secrets or API credentials must be owner-readable/writable only (`0600` on Unix). Startup fails closed if permissions are overly broad.
-- **Visible-only Chrome:** Magpie attaches only to visible Chrome windows and refuses headless browser execution.
+- **Owner-only `0600` config enforcement:** Configuration files containing local secrets or API credentials must be owner-readable/writable only (`0600` on Unix) and non-symlink regular files. Startup fails closed if permissions are overly broad. On Windows, store `config.json`, token files, and the Chrome profile inside user-private directories (such as `%LOCALAPPDATA%` or `%USERPROFILE%`), because Unix mode bits are not enforced on Windows NTFS ACLs.
+- **Visible-only Chrome & local CDP port boundary:** Magpie attaches only to visible Chrome windows and refuses headless browser execution. Note that Chrome's loopback DevTools port (`127.0.0.1:9222+`) has no per-user authentication; do not run Magpie on shared multi-user machines where untrusted OS users can connect to loopback ports.
 - **No credential or session exfiltration:** Magpie never extracts, exports, or transmits browser cookies, `localStorage`/`sessionStorage`, saved passwords, or payment card details.
 
 ### Fail-Closed Financial & Execution Invariants
 
-- **Hard spend and pacing ceilings:** Per-item, rolling spend, and request/action pacing ceilings are strictly enforced before any purchase action executes.
+- **Hard spend and pacing ceilings:** Per-item, per-currency daily spend (resetting at `00:00 UTC`), global daily order count, and request/action pacing ceilings are strictly enforced before any purchase action executes.
 - **Atomic SQLite CAS click-once pay guard:** Payment trigger transitions use an atomic SQLite compare-and-swap (CAS) guard so a checkout payment button can be clicked at most once per guarded transaction.
 - **Unsettled-payment lock:** If a payment attempt enters an unsettled or ambiguous completion state, Magpie engages a persistent lock that blocks further payment execution until the state is reconciled.
 

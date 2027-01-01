@@ -2725,7 +2725,7 @@ async fn local_mcp_security_boundaries_tools_and_fail_closed_gates() {
         .await
         .unwrap();
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 15);
 
     // 3. Fail-closed: MCP CANNOT arm or select turbo_auto_pay while ui.mcp_allow_turbo_arm == false
     let turbo_arm: Value = client
@@ -2929,22 +2929,29 @@ async fn local_mcp_security_boundaries_tools_and_fail_closed_gates() {
     assert_eq!(panic_res["result"]["isError"], json!(false));
     assert!(orch.is_panicked());
 
-    let clear_no_confirm: Value = client
-        .post(&mcp_url)
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": { "name": "magpie_clear_panic", "arguments": { "confirm": false } }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(clear_no_confirm["result"]["isError"], json!(true));
+    // Human-only safety resets (`magpie_clear_panic` and `magpie_clear_cooldown`) MUST NOT be exposed on MCP!
+    for forbidden_tool in ["magpie_clear_panic", "magpie_clear_cooldown"] {
+        let forbidden_res: Value = client
+            .post(&mcp_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": forbidden_tool, "arguments": { "confirm": true } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            forbidden_res["error"]["code"],
+            json!(-32602),
+            "MCP MUST reject human-only reset tool {forbidden_tool}"
+        );
+    }
     assert!(orch.is_panicked());
 
     let bad_arg: Value = client
@@ -5613,5 +5620,256 @@ async fn browser_gui_setup_security_save_test_token_and_finish() {
     setup_srv.abort();
     setup2_srv.abort();
     disc_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 44. Combined 3-way security sweep regression test (Astra 6.3 + Fable 5.2 + Research Subagent):
+///     - P1-A: Cross-origin feed path overrides & plaintext non-loopback HTTP rejected everywhere.
+///     - P1-C: Manual FastHold payment can be reconciled after tab closure (`released` -> `succeeded`).
+///     - P1-D: Relative DB/profile paths resolve against config directory & symlink configs rejected.
+///     - P2: Canonical UI/MCP token collision blocked, SSE cumulative data cap enforced, webhook
+///           pre-auth + Host + Origin + non-blocking 503 verified, Setup UI chrome_path allowlist verified.
+#[tokio::test]
+async fn security_sweep_p1_and_p2_regressions() {
+    use magpie_v2::config::write_secure_config;
+    use magpie_v2::feed::batch::{BatchFeedClient, DiscoveryClient};
+    use magpie_v2::feed::sse::{SseFeedClient, SseFrameParser, MAX_SSE_LINE_BYTES};
+    use magpie_v2::feed::webhook_rx::{webhook_router, WebhookRxState};
+    use magpie_v2::setup::{build_guided_config, SetupParams};
+    use magpie_v2::setup_ui::{build_setup_router, SetupUiOptions};
+    use magpie_v2::store::AttemptState;
+    use std::path::PathBuf;
+
+    // 1. P1-A: Cross-origin feed paths & non-loopback plaintext HTTP rejected in all feed clients
+    assert!(DiscoveryClient::new("http://vinotify.me", "tok", "/api/v1/integrations/discovery/v2").is_err());
+    assert!(DiscoveryClient::new("https://vinotify.me", "tok", "https://evil.example/steal").is_err());
+    assert!(DiscoveryClient::new("https://vinotify.me", "tok", "//evil.example/steal").is_err());
+    assert!(SseFeedClient::new("https://vinotify.me", "tok", "http://evil.example/sse").is_err());
+    assert!(BatchFeedClient::new("https://vinotify.me", "tok", "//evil.example/batch", 25).is_err());
+
+    // 2. P1-D + P2-6: Config relative path resolution, symlink refusal, and canonical token collision
+    let dir = std::env::temp_dir().join(format!("magpie_sweep_reg_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.json");
+    let cfg = build_guided_config(SetupParams {
+        feed_base_url: "https://vinotify.me".to_string(),
+        bearer_token: "vni_sweep_test_token_12345".to_string(),
+        markets: vec!["UK".to_string()],
+        max_item_price_minor: 5_000,
+        max_checkout_total_minor: 6_500,
+        max_daily_spend_minor: 20_000,
+        max_daily_count: 5,
+        title_exclude_all: vec!["fake".to_string()],
+        chrome_path: None,
+        user_data_dir: PathBuf::from(".profile-rel"),
+        debug_port: 9222,
+        db_path: PathBuf::from("rel.sqlite3"),
+    })
+    .unwrap();
+
+    // Feed path override rejected in AppConfig::validate()
+    let mut bad_feed_cfg = cfg.clone();
+    bad_feed_cfg.feed.sse_path = "https://evil.example/steal".to_string();
+    assert!(bad_feed_cfg.validate().is_err());
+
+    // Canonical UI/MCP token collision rejected in AppConfig::validate()
+    let mut bad_tok_cfg = cfg.clone();
+    bad_tok_cfg.ui.token_file = Some(dir.join("./same.token"));
+    bad_tok_cfg.ui.mcp_token_file = Some(dir.join("same.token"));
+    assert!(bad_tok_cfg.validate().is_err());
+
+    // Relative paths resolve against config_path parent directory on load
+    write_secure_config(&cfg_path, &cfg).unwrap();
+    let loaded = AppConfig::load_from_path(&cfg_path).unwrap();
+    let canon_dir = std::fs::canonicalize(&dir).unwrap();
+    assert_eq!(loaded.storage.db_path, canon_dir.join("rel.sqlite3"));
+    assert_eq!(loaded.browser.user_data_dir, canon_dir.join(".profile-rel"));
+
+    #[cfg(unix)]
+    {
+        let sym_cfg = dir.join("sym-config.json");
+        std::os::unix::fs::symlink(&cfg_path, &sym_cfg).unwrap();
+        assert!(
+            AppConfig::load_from_path(&sym_cfg).is_err(),
+            "AppConfig::load_from_path MUST refuse symlink configs"
+        );
+    }
+
+    // 3. P1-C: Manual FastHold payment reconcilable AFTER tab closure (`held` -> `released` -> `succeeded`)
+    let store = Store::open(&dir.join("fh_reconcile.sqlite3")).unwrap();
+    let (fh_ik, _) = store
+        .record_feed_item(
+            "ev-fh-1",
+            "42",
+            "UK",
+            "GBP",
+            "2027-01-01T08:50:00Z",
+            "2027-01-01T08:50:00Z",
+            "99887766",
+            "https://www.vinted.co.uk/items/99887766",
+            "Vintage Jacket",
+            2_500,
+            false,
+            "{}",
+            "{}",
+        )
+        .unwrap();
+    let aid = store
+        .create_attempt(
+            &fh_ik,
+            "ev-fh-1",
+            "42",
+            "99887766",
+            "UK",
+            "GBP",
+            "Vintage Jacket",
+            "https://www.vinted.co.uk/items/99887766",
+            "fast_hold",
+            AttemptState::Held,
+            None,
+            None,
+            2_500,
+        )
+        .unwrap();
+    store
+        .release_held_attempt(&aid, "tab_closed_externally")
+        .unwrap();
+    // Marking a released FastHold attempt as Not Paid stays rejected; marking Paid succeeds and commits spend!
+    assert!(store
+        .reconcile_attempt_detailed(&aid, false, None, None, None)
+        .is_err());
+    store
+        .reconcile_attempt_detailed(&aid, true, Some("ORD-FH-MANUAL-1"), Some(2_950), Some("2027-01-01"))
+        .unwrap();
+    let usage = store.get_daily_usage("2027-01-01", "GBP").unwrap();
+    assert_eq!(usage.committed_spend_minor, 2_950);
+    assert_eq!(usage.total_count, 1);
+    let exported = store.list_exportable_orders(10).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].order_id.as_deref(), Some("ORD-FH-MANUAL-1"));
+
+    // 4. P2-7: SSE cumulative multi-line `data:` cap enforces 1 MiB limit
+    let mut parser = SseFrameParser::default();
+    let big_chunk = format!("data: {}", "x".repeat(300_000));
+    assert!(parser.feed_line_checked(&big_chunk).is_ok());
+    assert!(parser.feed_line_checked(&big_chunk).is_ok());
+    assert!(parser.feed_line_checked(&big_chunk).is_ok());
+    assert!(
+        parser.feed_line_checked(&big_chunk).is_err(),
+        "cumulative SSE data lines > 1 MiB MUST fail closed"
+    );
+
+    // 5. P2-7: Webhook enforces Host, rejects Origin, authenticates BEFORE JSON parsing, and returns 503 when full
+    let (wh_tx, mut wh_rx) = tokio::sync::mpsc::channel(1);
+    let wh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_port = wh_listener.local_addr().unwrap().port();
+    let wh_url = format!("http://127.0.0.1:{wh_port}/webhook");
+    let wh_srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            wh_listener,
+            webhook_router(WebhookRxState::new("secret_webhook_1234567890".to_string(), wh_tx)),
+        )
+        .await;
+    });
+    let http = reqwest::Client::new();
+    // Unauthenticated invalid JSON returns 401 (auth ran BEFORE JSON extractor!)
+    let r_unauth_bad_json = http
+        .post(&wh_url)
+        .header("Content-Type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unauth_bad_json.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Origin header rejected with 403
+    let r_origin = http
+        .post(&wh_url)
+        .header("Origin", "https://evil.example")
+        .header("x-magpie-secret", "secret_webhook_1234567890")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Non-loopback Host rejected with 403
+    let r_host = http
+        .post(&wh_url)
+        .header("Host", "evil.example")
+        .header("x-magpie-secret", "secret_webhook_1234567890")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Fill channel (cap=1), second valid webhook returns 503 non-blocking
+    let wh_payload = json!({
+        "event": "new_items",
+        "search_id": 42,
+        "items": [{
+            "id": 555112,
+            "title": "Sweater",
+            "price": "15.00",
+            "currency": "GBP",
+            "url": "https://www.vinted.co.uk/items/555112-sweater"
+        }]
+    });
+    let r1 = http
+        .post(&wh_url)
+        .header("x-magpie-secret", "secret_webhook_1234567890")
+        .json(&wh_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), reqwest::StatusCode::ACCEPTED);
+    let r2 = http
+        .post(&wh_url)
+        .header("x-magpie-secret", "secret_webhook_1234567890")
+        .json(&wh_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let _ = wh_rx.try_recv();
+    wh_srv.abort();
+
+    // 6. P2-4: Setup UI rejects arbitrary non-Chromium chrome_path (/bin/sh)
+    let setup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let setup_port = setup_listener.local_addr().unwrap().port();
+    let setup_base = format!("http://127.0.0.1:{setup_port}");
+    let (setup_router, setup_token, _, _) = build_setup_router(SetupUiOptions {
+        config_path: dir.join("setup-chrome-test.json"),
+        cdp_port_override: None,
+        user_data_dir_override: None,
+        feed_base_url: "https://vinotify.me".to_string(),
+        env_token: None,
+        expected_port: Some(setup_port),
+    });
+    let setup_srv = tokio::spawn(async move {
+        let _ = axum::serve(setup_listener, setup_router).await;
+    });
+    let r_evil_chrome = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({
+            "bearer_token": "vni_sweep_test_token_12345",
+            "markets": ["UK"],
+            "max_item_price": "50.00",
+            "max_checkout_total": "65.00",
+            "max_daily_spend": "200.00",
+            "max_daily_count": 5,
+            "chrome_path": "/bin/sh"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_evil_chrome.status(), reqwest::StatusCode::BAD_REQUEST);
+    let _ = MAX_SSE_LINE_BYTES;
+
+    setup_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

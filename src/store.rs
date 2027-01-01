@@ -346,7 +346,7 @@ pub struct ExportedOrder {
 }
 
 type ClaimRow = (String, Option<String>, Option<String>, String, String);
-type ReconcileRow = (String, String, i64, Option<i64>, Option<String>, String);
+type ReconcileRow = (String, String, String, i64, Option<i64>, Option<String>, String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmitOutcome {
@@ -2485,7 +2485,7 @@ impl Store {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let row: Option<ReconcileRow> = tx
                 .query_row(
-                    "SELECT state, currency, item_price_minor, final_total_minor, pay_clicked_at, created_at
+                    "SELECT state, mode, currency, item_price_minor, final_total_minor, pay_clicked_at, created_at
                      FROM purchase_attempts WHERE attempt_id = ?1",
                     params![attempt_id],
                     |r| {
@@ -2496,11 +2496,12 @@ impl Store {
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
+                            r.get(6)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((st, currency, item_price_minor, final_total_minor, pay_clicked_at, created_at)) =
+            let Some((st, mode, currency, item_price_minor, final_total_minor, pay_clicked_at, created_at)) =
                 row
             else {
                 return Err(StoreError::InvalidReconcileState(
@@ -2511,6 +2512,7 @@ impl Store {
                 st.as_str(),
                 "unknown_reconcile" | "submitted" | "needs_user_action"
             ) || (st == "held" && confirmed_paid)
+                || (st == "released" && mode == "fast_hold" && confirmed_paid)
                 || (st == "pay_claimed" && allow_pay_claimed_recovery);
             if !allowed {
                 return Err(StoreError::InvalidReconcileState(format!(

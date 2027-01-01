@@ -487,6 +487,7 @@ pub fn detect_chrome_binary(configured: Option<&str>) -> Option<String> {
 async fn fetch_debugger_ws_url(port: u16) -> Result<String, CdpError> {
     let http = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|e| CdpError::Connect(e.to_string()))?;
@@ -499,6 +500,15 @@ async fn fetch_debugger_ws_url(port: u16) -> Result<String, CdpError> {
         .json()
         .await
         .map_err(|e| CdpError::Decode(e.to_string()))?;
+    if resp
+        .get("Browser")
+        .and_then(|v| v.as_str())
+        .is_some_and(|b| b.to_ascii_lowercase().contains("headless"))
+    {
+        return Err(CdpError::Connect(
+            "refusing to attach to headless Chrome; Magpie requires visible Chrome".to_string(),
+        ));
+    }
     resp.get("webSocketDebuggerUrl")
         .and_then(|v| v.as_str())
         .map(String::from)
@@ -705,12 +715,24 @@ impl ChromeProcess {
             });
         }
 
-        let bin = detect_chrome_binary(cfg.chrome_path.as_deref()).ok_or_else(|| {
-            CdpError::Launch(
-                "Chrome/Chromium binary not found; set browser.chrome_path or MAGPIE_CHROME_PATH"
-                    .to_string(),
-            )
-        })?;
+        let bin = if let Some(configured) = cfg.chrome_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let p = Path::new(configured);
+            match std::fs::metadata(p) {
+                Ok(m) if m.is_file() => configured.to_string(),
+                _ => {
+                    return Err(CdpError::Launch(format!(
+                        "configured browser.chrome_path does not exist or is not a file: {configured}"
+                    )));
+                }
+            }
+        } else {
+            detect_chrome_binary(None).ok_or_else(|| {
+                CdpError::Launch(
+                    "Chrome/Chromium binary not found; set browser.chrome_path or MAGPIE_CHROME_PATH"
+                        .to_string(),
+                )
+            })?
+        };
 
         let normalized_user_data_dir = strip_trailing_dir_dot_and_slashes(&cfg.user_data_dir);
         if let Ok(meta) = std::fs::symlink_metadata(&normalized_user_data_dir) {
