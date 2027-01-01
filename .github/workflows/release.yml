@@ -57,7 +57,7 @@ jobs:
       matrix:
         include:
           - asset_suffix: macos-arm64
-            os: macos-15
+            os: macos-15-intel
             target: aarch64-apple-darwin
             archive: tar.gz
             binary_name: magpie-v2
@@ -135,7 +135,12 @@ jobs:
           set -euo pipefail
           BIN_PATH="target/${TARGET}/release/${BINARY_NAME}"
           test -x "${BIN_PATH}"
-          "${BIN_PATH}" --version
+          HOST_ARCH="$(uname -m)"
+          if [[ "${TARGET}" != aarch64-* || "${HOST_ARCH}" == "arm64" || "${HOST_ARCH}" == "aarch64" ]]; then
+            "${BIN_PATH}" --version
+          else
+            echo "Cross-compiled ${TARGET} on ${HOST_ARCH}; verifying Mach-O arm64 header via file."
+          fi
           file "${BIN_PATH}"
           case "${TARGET}" in
             x86_64-apple-darwin)

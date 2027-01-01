@@ -1,6 +1,6 @@
-# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.2`)
+# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.3`)
 
-> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.2`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
+> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.3`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
 
 Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted API / SSE / webhook feeds**, **Vinted auto-reserve (`fast_hold`)**, and **Vinted autobuy / autocop** across **27 Vinted markets** (`vinted.co.uk`, `vinted.fr`, `vinted.de`, `vinted.it`, `vinted.es`, `vinted.nl`, `vinted.pl`, `vinted.com`, `vinted.com.au`, and EU/UK regions). Magpie v2 connects to [Vinotify](https://vinotify.me) Integration API alerts or local webhooks, speaks raw Chrome DevTools Protocol (CDP) over WebSockets with zero Playwright and zero Node.js overhead, and includes a browser GUI setup wizard, local HTTP control API, and MCP server.
 
@@ -45,18 +45,18 @@ Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted
 
 ## Quick Start (3 Steps)
 
-### 1. Install `magpie-v2` (Alpha `v2.0.0-alpha.2`)
+### 1. Install `magpie-v2` (Alpha `v2.0.0-alpha.3`)
 
 **macOS / Linux (verified SHA-256 alpha binary):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.2/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.2 sh
+curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.3/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.3 sh
 ```
 
 **Windows PowerShell (verified SHA-256 alpha binary):**
 
 ```powershell
-$env:MAGPIE_VERSION="v2.0.0-alpha.2"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.2/scripts/install.ps1 | iex
+$env:MAGPIE_VERSION="v2.0.0-alpha.3"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.3/scripts/install.ps1 | iex
 ```
 
 Or build from source:
