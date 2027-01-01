@@ -18,18 +18,21 @@ require_cmd curl
 require_cmd tar
 require_cmd uname
 require_cmd mktemp
+require_cmd awk
+require_cmd sed
+require_cmd tr
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "${OS}:${ARCH}" in
     Darwin:arm64)
-        TARGET="aarch64-apple-darwin"
+        ASSET_SUFFIX="macos-arm64"
         ;;
     Darwin:x86_64)
-        TARGET="x86_64-apple-darwin"
+        ASSET_SUFFIX="macos-x86_64"
         ;;
     Linux:x86_64|Linux:amd64)
-        TARGET="x86_64-unknown-linux-gnu"
+        ASSET_SUFFIX="linux-x86_64"
         ;;
     *)
         echo "Error: unsupported platform ${OS}/${ARCH}. Build from source with 'cargo build --release'." >&2
@@ -37,30 +40,58 @@ case "${OS}:${ARCH}" in
         ;;
 esac
 
+extract_tag_name() {
+    tr ',' '\n' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
 if [ "$VERSION" = "latest" ]; then
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+    API_JSON="$(curl -fsSL --proto '=https' --tlsv1.2 \
+        -H "Accept: application/vnd.github+json" \
+        -H "User-Agent: magpie-v2-installer" \
+        "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)"
+    TAG="$(printf '%s' "$API_JSON" | extract_tag_name)"
+    if [ -z "$TAG" ]; then
+        API_JSON="$(curl -fsSL --proto '=https' --tlsv1.2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: magpie-v2-installer" \
+            "https://api.github.com/repos/${REPO}/releases?per_page=1")"
+        TAG="$(printf '%s' "$API_JSON" | extract_tag_name)"
+    fi
+    if [ -z "$TAG" ]; then
+        echo "Error: could not resolve latest release tag for ${REPO}." >&2
+        exit 1
+    fi
 else
     case "$VERSION" in
         v*) TAG="$VERSION" ;;
         *) TAG="v${VERSION}" ;;
     esac
-    case "$TAG" in
-        *[!A-Za-z0-9._-]*)
-            echo "Error: invalid MAGPIE_VERSION '${VERSION}'." >&2
-            exit 1
-            ;;
-    esac
-    BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 fi
 
-ARCHIVE="magpie-v2-${TARGET}.tar.gz"
+case "$TAG" in
+    v*[!A-Za-z0-9._-]*|*..*|""|v)
+        echo "Error: invalid release tag '${TAG}'." >&2
+        exit 1
+        ;;
+    v*)
+        ;;
+    *)
+        echo "Error: invalid release tag '${TAG}'." >&2
+        exit 1
+        ;;
+esac
+
+ARCHIVE_BASENAME="magpie-v2-${TAG}-${ASSET_SUFFIX}"
+ARCHIVE="${ARCHIVE_BASENAME}.tar.gz"
+BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+
 TMP_DIR="$(mktemp -d)"
 cleanup() {
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
 
-echo "Downloading ${ARCHIVE} and SHA256SUMS.txt..."
+echo "Downloading ${ARCHIVE} and SHA256SUMS.txt (${TAG})..."
 curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
@@ -94,15 +125,16 @@ fi
 echo "SHA-256 verified (${ACTUAL_SHA})."
 
 mkdir -p "${TMP_DIR}/unpack"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/unpack" magpie-v2
-if [ ! -f "${TMP_DIR}/unpack/magpie-v2" ] || [ -L "${TMP_DIR}/unpack/magpie-v2" ]; then
+INNER_BIN="${ARCHIVE_BASENAME}/magpie-v2"
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/unpack" "${INNER_BIN}"
+if [ ! -f "${TMP_DIR}/unpack/${INNER_BIN}" ] || [ -L "${TMP_DIR}/unpack/${INNER_BIN}" ]; then
     echo "Error: expected regular magpie-v2 binary inside archive." >&2
     exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
-chmod 755 "${TMP_DIR}/unpack/magpie-v2"
-mv -f "${TMP_DIR}/unpack/magpie-v2" "${INSTALL_DIR}/magpie-v2"
+chmod 755 "${TMP_DIR}/unpack/${INNER_BIN}"
+mv -f "${TMP_DIR}/unpack/${INNER_BIN}" "${INSTALL_DIR}/magpie-v2"
 
 echo ""
 echo "Installed magpie-v2 to ${INSTALL_DIR}/magpie-v2"
@@ -119,5 +151,5 @@ case ":${PATH}:" in
 esac
 
 echo ""
-echo "Next step — run guided setup:"
+echo "Next step — launch browser GUI setup:"
 echo "  ${INSTALL_DIR}/magpie-v2 --setup"

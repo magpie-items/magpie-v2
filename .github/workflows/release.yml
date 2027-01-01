@@ -232,7 +232,7 @@ jobs:
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
-      - name: Detect prerelease tag
+      - name: Detect prerelease tag and build release notes
         id: release_meta
         shell: bash
         env:
@@ -241,8 +241,41 @@ jobs:
           set -euo pipefail
           if [[ "${TAG_NAME}" == *-* ]]; then
             echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+            cat > release-notes.md <<EOF
+          > **Alpha Prerelease (${TAG_NAME}) — For Testing Only**
+          >
+          > This prerelease is published for testing only. Start in safe \`open_instant\` or \`fast_hold\` mode with low spend caps and run live \`doctor\` verification before testing any checkout automation.
+
+          ### Verified Install (SHA-256 checked against \`SHA256SUMS.txt\`)
+
+          **macOS / Linux:**
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.sh | MAGPIE_VERSION=${TAG_NAME} sh
+          \`\`\`
+
+          **Windows PowerShell:**
+          \`\`\`powershell
+          \$env:MAGPIE_VERSION="${TAG_NAME}"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.ps1 | iex
+          \`\`\`
+
+          ### First Run
+          Run \`magpie-v2\` with no \`config.json\` to launch the local browser setup wizard on \`127.0.0.1\`.
+          EOF
           else
             echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+            cat > release-notes.md <<EOF
+          ### Verified Install (SHA-256 checked against \`SHA256SUMS.txt\`)
+
+          **macOS / Linux:**
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.sh | MAGPIE_VERSION=${TAG_NAME} sh
+          \`\`\`
+
+          **Windows PowerShell:**
+          \`\`\`powershell
+          \$env:MAGPIE_VERSION="${TAG_NAME}"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.ps1 | iex
+          \`\`\`
+          EOF
           fi
 
       - name: Publish GitHub Release
@@ -251,6 +284,7 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: Magpie v2 ${{ github.ref_name }}
           prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          body_path: release-notes.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

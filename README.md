@@ -1,4 +1,6 @@
-# Magpie v2 (`magpie-v2`)
+# Magpie v2 (`magpie-v2`) — Alpha (`v2.0.0-alpha.1`, Testing Only)
+
+> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.1`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
 
 Independent open-source Rust purchasing companion for Vinted feeds (`https://github.com/magpie-items/magpie-v2`), speaking raw Chrome DevTools Protocol (CDP) over WebSockets with zero Playwright and zero Node.js overhead.
 
@@ -36,18 +38,18 @@ Independent open-source Rust purchasing companion for Vinted feeds (`https://git
 
 ## Quick Start (3 Steps)
 
-### 1. Install `magpie-v2`
+### 1. Install `magpie-v2` (Alpha `v2.0.0-alpha.1`)
 
-**macOS / Linux (verified SHA-256 release binary):**
+**macOS / Linux (verified SHA-256 alpha binary):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.1 sh
 ```
 
-**Windows PowerShell (verified SHA-256 release binary):**
+**Windows PowerShell (verified SHA-256 alpha binary):**
 
 ```powershell
-irm https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.ps1 | iex
+$env:MAGPIE_VERSION="v2.0.0-alpha.1"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/main/scripts/install.ps1 | iex
 ```
 
 Or build from source:
