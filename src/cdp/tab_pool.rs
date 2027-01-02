@@ -51,6 +51,7 @@ pub struct WarmTabPool {
     state: Arc<Mutex<PoolState>>,
     origins: Arc<HashMap<String, String>>,
     watcher_started: Arc<AtomicBool>,
+    refill_paused: Arc<AtomicBool>,
 }
 
 impl WarmTabPool {
@@ -75,7 +76,16 @@ impl WarmTabPool {
             state: Arc::new(Mutex::new(PoolState { pools, in_flight })),
             origins: Arc::new(origins),
             watcher_started: Arc::new(AtomicBool::new(false)),
+            refill_paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_refill_paused(&self, paused: bool) {
+        self.refill_paused.store(paused, Ordering::Release);
+    }
+
+    pub fn is_refill_paused(&self) -> bool {
+        self.refill_paused.load(Ordering::Acquire)
     }
 
     /// Starts the Target lifecycle watcher (idempotent) to evict destroyed/detached warm tabs.
@@ -108,37 +118,20 @@ impl WarmTabPool {
     }
 
     fn evict_target(&self, target_id: &str) {
-        let mut evicted_markets = Vec::new();
+        // Never auto-respawn tabs when a user closes a tab or Chrome window —
+        // doing so creates a reopen storm and triggers Vinted 429 rate limits.
         if let Ok(mut st) = self.state.lock() {
-            for (mkt, q) in st.pools.iter_mut() {
-                let before = q.len();
+            for q in st.pools.values_mut() {
                 q.retain(|t| t.target_id != target_id);
-                if q.len() < before {
-                    evicted_markets.push(mkt.clone());
-                }
-            }
-        }
-        for m in evicted_markets {
-            if let Some(origin) = self.origins.get(&m) {
-                self.schedule_refill(m, origin.clone());
             }
         }
     }
 
     fn evict_session(&self, session_id: &str) {
-        let mut evicted_markets = Vec::new();
+        // Never auto-respawn tabs when a session detaches externally.
         if let Ok(mut st) = self.state.lock() {
-            for (mkt, q) in st.pools.iter_mut() {
-                let before = q.len();
+            for q in st.pools.values_mut() {
                 q.retain(|t| t.session_id != session_id);
-                if q.len() < before {
-                    evicted_markets.push(mkt.clone());
-                }
-            }
-        }
-        for m in evicted_markets {
-            if let Some(origin) = self.origins.get(&m) {
-                self.schedule_refill(m, origin.clone());
             }
         }
     }
@@ -250,8 +243,73 @@ impl WarmTabPool {
         self.spawn_warm_tab(&profile.code, &profile.origin).await
     }
 
+    /// Gently warms at most 1 tab per market (up to `max_markets`) when armed and not paused,
+    /// skipping any market that already has a warm tab or in-flight creation.
+    pub async fn warm_one_per_market(&self, markets: &[String], max_markets: usize) -> usize {
+        if self.cdp.is_closed() || self.is_refill_paused() || max_markets == 0 {
+            return 0;
+        }
+        self.start_lifecycle_watcher().await;
+        let mut selected = Vec::new();
+        for m in markets {
+            let code = crate::markets::normalize_market_code(m);
+            if self.origins.contains_key(&code) && !selected.contains(&code) {
+                selected.push(code);
+                if selected.len() >= max_markets {
+                    break;
+                }
+            }
+        }
+        if selected.is_empty() {
+            if self.origins.contains_key("UK") {
+                selected.push("UK".to_string());
+            } else if let Some(first) = self.origins.keys().next() {
+                selected.push(first.clone());
+            }
+        }
+        let mut spawned = 0usize;
+        for market in selected {
+            if self.cdp.is_closed() || self.is_refill_paused() {
+                break;
+            }
+            let Some(origin) = self.origins.get(&market).cloned() else {
+                continue;
+            };
+            let should_spawn = {
+                let Ok(mut st) = self.state.lock() else {
+                    break;
+                };
+                let ready = st.pools.get(&market).map(|q| q.len()).unwrap_or(0);
+                let inflight = *st.in_flight.get(&market).unwrap_or(&0);
+                if ready + inflight == 0 {
+                    *st.in_flight.entry(market.clone()).or_insert(0) += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !should_spawn {
+                continue;
+            }
+            let _guard = InFlightGuard {
+                state: Arc::clone(&self.state),
+                market: market.clone(),
+            };
+            if let Ok(tab) = self.spawn_warm_tab(&market, &origin).await {
+                if let Ok(mut st) = self.state.lock() {
+                    st.pools.entry(market).or_default().push_back(tab);
+                }
+                spawned += 1;
+            }
+        }
+        if spawned > 0 {
+            tracing::info!(warm_tabs = spawned, "armed warm tab ready");
+        }
+        spawned
+    }
+
     fn schedule_refill(&self, market: String, origin: String) {
-        if self.cdp.is_closed() {
+        if self.cdp.is_closed() || self.is_refill_paused() {
             return;
         }
         // Reserve an in-flight slot under lock so concurrent refills never over-spawn

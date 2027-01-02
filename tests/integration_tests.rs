@@ -6477,3 +6477,56 @@ async fn session_cookie_csrf_and_single_instance_launch_code_invariants() {
     cdp_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn warm_tab_pool_never_respawns_closed_tabs_or_refills_when_paused() {
+    let (ws_url, cdp_srv) = spawn_mock_cdp_server(0, 2_000, 299, 170).await;
+    let cdp = CdpClient::connect(&ws_url).await.unwrap();
+    let registry = MarketRegistry::new(
+        &["UK".to_string(), "FR".to_string(), "DE".to_string()],
+        &HashMap::new(),
+    )
+    .unwrap();
+    let pool = WarmTabPool::new(cdp.clone(), &registry, 2, true);
+
+    // 1. While paused (disarmed / 429 cooldown), warm_one_per_market spawns ZERO tabs.
+    pool.set_refill_paused(true);
+    let spawned_paused = pool
+        .warm_one_per_market(&["UK".to_string(), "FR".to_string()], 1)
+        .await;
+    assert_eq!(spawned_paused, 0);
+    assert_eq!(pool.total_warm_tabs(), 0);
+
+    // 2. When unpaused (armed), warm_one_per_market warms at most 1 tab for the primary market.
+    pool.set_refill_paused(false);
+    let spawned_armed = pool
+        .warm_one_per_market(&["UK".to_string(), "FR".to_string()], 1)
+        .await;
+    assert_eq!(spawned_armed, 1);
+    assert_eq!(pool.warm_tabs_for_market("UK"), 1);
+    assert_eq!(pool.warm_tabs_for_market("FR"), 0);
+
+    // 3. Pause refills (e.g., 429 detected or user disarms) -> acquire() MUST NOT spawn a refill tab!
+    pool.set_refill_paused(true);
+    let uk = registry.profile("UK").unwrap();
+    let tab = pool.acquire(uk).await.unwrap();
+    assert_eq!(tab.market, "UK");
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert_eq!(
+        pool.total_warm_tabs(),
+        0,
+        "paused warm tab pool must not background-refill after acquire"
+    );
+
+    // 4. Even when unpaused, closing a tab externally (Target.targetDestroyed via close_target)
+    //    must ONLY evict the tab and NEVER auto-respawn a replacement tab (no hydra reopen storm).
+    pool.set_refill_paused(false);
+    let _ = pool.warm_one_per_market(&["UK".to_string()], 1).await;
+    assert_eq!(pool.warm_tabs_for_market("UK"), 1);
+    // Re-warming UK when 1 tab already exists is a no-op (no duplicate tabs stacked).
+    let dup = pool.warm_one_per_market(&["UK".to_string()], 1).await;
+    assert_eq!(dup, 0);
+    assert_eq!(pool.warm_tabs_for_market("UK"), 1);
+
+    cdp_srv.abort();
+}

@@ -1,6 +1,6 @@
-# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.8`)
+# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.9`)
 
-> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.8`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
+> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.9`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
 
 Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted API / SSE / webhook feeds**, **Vinted auto-reserve (`fast_hold`)**, and **Vinted autobuy / autocop** across **27 Vinted markets** (`vinted.co.uk`, `vinted.fr`, `vinted.de`, `vinted.it`, `vinted.es`, `vinted.nl`, `vinted.pl`, `vinted.com`, `vinted.com.au`, and EU/UK regions). Magpie v2 connects to [Vinotify](https://vinotify.me) Integration API alerts or local webhooks, speaks raw Chrome DevTools Protocol (CDP) over WebSockets with zero Playwright and zero Node.js overhead, and includes a browser GUI setup wizard, local HTTP control API, and MCP server.
 
@@ -46,29 +46,29 @@ Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted
 ## Quick Start — Desktop App (No Terminal Needed)
 
 1. **Download Magpie** from the [latest GitHub Release](https://github.com/magpie-items/magpie-v2/releases):
-   - **macOS (Apple Silicon M1–M4):** `Magpie-v2.0.0-alpha.8-macos-arm64.dmg` — open the `.dmg` and drag **Magpie** to **Applications**. (Before Apple notarization is added, right-click **Magpie** -> **Open** on the first launch.)
-   - **macOS (Intel):** `Magpie-v2.0.0-alpha.8-macos-x86_64.dmg` — open the `.dmg` and drag **Magpie** to **Applications**.
-   - **Windows (x64):** `Magpie-v2.0.0-alpha.8-windows-x86_64.zip` — extract and double-click **Magpie.exe**.
+   - **macOS (Apple Silicon M1–M4):** `Magpie-v2.0.0-alpha.9-macos-arm64.dmg` — open the `.dmg` and drag **Magpie** to **Applications**. (Before Apple notarization is added, right-click **Magpie** -> **Open** on the first launch.)
+   - **macOS (Intel):** `Magpie-v2.0.0-alpha.9-macos-x86_64.dmg` — open the `.dmg` and drag **Magpie** to **Applications**.
+   - **Windows (x64):** `Magpie-v2.0.0-alpha.9-windows-x86_64.zip` — extract and double-click **Magpie.exe**.
 2. **Double-click Magpie:**
    - Magpie starts quietly in your macOS menu bar or Windows system tray with no terminal window.
    - On first run, Magpie opens Setup in your browser already unlocked. Paste your Vinotify token, sign in to Vinted in Chrome, run a checkout check, and click **Start Magpie**.
    - On every later visit, your browser stays unlocked automatically via a loopback `HttpOnly; SameSite=Strict` cookie (no API token copying needed).
    - Use the menu-bar / tray icon anytime to **Open Magpie**, **Stop everything** (instant panic stop even when the browser is closed), or **Quit Magpie**.
 
-## Quick Start — CLI & MCP (`v2.0.0-alpha.8`)
+## Quick Start — CLI & MCP (`v2.0.0-alpha.9`)
 
 ### 1. Install `magpie-v2` CLI (SHA-256 verified)
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.8/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.8 sh
+curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.9/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.9 sh
 ```
 
 **Windows PowerShell:**
 
 ```powershell
-$env:MAGPIE_VERSION="v2.0.0-alpha.8"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.8/scripts/install.ps1 | iex
+$env:MAGPIE_VERSION="v2.0.0-alpha.9"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.9/scripts/install.ps1 | iex
 ```
 
 Or build from source:

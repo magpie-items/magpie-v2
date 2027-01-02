@@ -478,10 +478,13 @@ pub async fn run_live_runtime(
     let tab_pool = WarmTabPool::new(
         cdp.clone(),
         &registry,
-        config.browser.warm_pool_size,
+        config.browser.warm_pool_size.min(2),
         config.browser.block_heavy_media,
     );
-    tab_pool.warm_markets(&active_markets).await;
+    // Start disarmed with ZERO Vinted tabs opened automatically — warm 1 tab only when armed,
+    // and never auto-respawn tabs closed by the user or while rate-limited.
+    tab_pool.set_refill_paused(true);
+    tab_pool.start_lifecycle_watcher().await;
 
     let executor: Arc<dyn ExecutionEngine> = if config.purchase.enable_direct_session {
         Arc::new(DirectSessionEngine::new(
@@ -536,10 +539,12 @@ pub async fn run_live_runtime(
         })
         .collect();
     let orch_rl = Arc::clone(&orch);
+    let tab_pool_rl = tab_pool.clone();
     let _rl_monitor = spawn_rate_limit_monitor_for_hosts(
         cdp.clone(),
         allowed_rl_hosts,
         Arc::new(move |hit| {
+            tab_pool_rl.set_refill_paused(true);
             let reason = if hit.envoy_rate_limited {
                 "x-envoy-ratelimited"
             } else {
@@ -551,6 +556,46 @@ pub async fn run_live_runtime(
 
     let (feed_tx, mut feed_rx) = tokio::sync::mpsc::channel::<FeedMessage>(512);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // Keep warm-tab pool paused while disarmed, panicked, or in 429 cooldown; gently warm
+    // at most 1 tab for the primary active market when the user clicks Arm.
+    {
+        let pool_ev = tab_pool.clone();
+        let active_mkts = active_markets.clone();
+        let mut ev_rx = orch.subscribe_telemetry();
+        let mut ev_shut = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = ev_rx.recv() => {
+                        match res {
+                            Ok(ev) => match ev.kind.as_str() {
+                                "armed" => {
+                                    pool_ev.set_refill_paused(false);
+                                    let p = pool_ev.clone();
+                                    let mkts = active_mkts.clone();
+                                    tokio::spawn(async move {
+                                        p.warm_one_per_market(&mkts, 1).await;
+                                    });
+                                }
+                                "disarmed" | "panic" | "rate_limit_cooldown" => {
+                                    pool_ev.set_refill_paused(true);
+                                }
+                                _ => {}
+                            },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = ev_shut.changed() => {
+                        if *ev_shut.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Bridge external desktop quit signal into the runtime shutdown channel.
     if let Some(ctrl) = &desktop_control {

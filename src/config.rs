@@ -483,7 +483,7 @@ fn default_cdp_port() -> u16 {
     9222
 }
 fn default_warm_pool_size() -> usize {
-    3
+    1
 }
 fn default_block_media() -> bool {
     true

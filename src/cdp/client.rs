@@ -773,6 +773,7 @@ impl ChromeProcess {
             .arg(format!("--user-data-dir={}", cfg.user_data_dir.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            .arg("--hide-crash-restore-bubble")
             .arg("--disable-background-timer-throttling")
             .arg("--disable-renderer-backgrounding")
             .arg("--window-size=1280,920")
