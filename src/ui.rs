@@ -16,7 +16,9 @@ use crate::config::{
 use crate::engine::Orchestrator;
 use crate::feed::push_orders_to_reselling_v3;
 use crate::mcp::{handle_mcp_request, McpHttpResponse, SUPPORTED_PROTOCOL_VERSIONS};
+use crate::rules::RuleDef;
 use crate::store::{ExportedOrder, SavedReplyTemplate};
+use crate::ui_theme::SHARED_UI_CSS;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -295,21 +297,25 @@ pub fn ui_router_with_launch(
         slot: Arc::clone(&launch_slot),
     };
     // NEVER embed credentials in unauthenticated `GET /` HTML (R2-P1-06).
+    let rendered = DASHBOARD_HTML.replace("/*__SHARED_UI_CSS__*/", SHARED_UI_CSS);
     let state = UiState {
         orch,
         ui_token: Arc::new(ui_token.clone()),
         mcp_token: Arc::new(mcp_token.clone()),
         expected_port,
-        rendered_html: Arc::new(DASHBOARD_HTML.to_string()),
+        rendered_html: Arc::new(rendered),
         launch_slot,
     };
 
     let router = Router::new()
         .route("/", get(index_html))
+        .route("/favicon.ico", get(favicon_no_content))
         .route("/mcp", post(post_mcp))
         .route("/api/session/exchange", post(post_session_exchange))
         .route("/api/status", get(get_status))
         .route("/api/config/public", get(get_public_config))
+        .route("/api/searches", get(get_searches))
+        .route("/api/searches/{search_id}/rules", post(post_search_rules))
         .route("/api/limits", get(get_limits).post(post_limits))
         .route("/api/holds", get(get_holds))
         .route("/api/unsettled", get(get_unsettled))
@@ -378,6 +384,10 @@ pub fn ui_router(orch: Arc<Orchestrator>) -> (Router, String) {
 
 async fn index_html(State(state): State<UiState>) -> Html<String> {
     Html((*state.rendered_html).clone())
+}
+
+async fn favicon_no_content() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Deserialize)]
@@ -483,6 +493,92 @@ async fn get_status(State(state): State<UiState>) -> Json<Value> {
 
 async fn get_public_config(State(state): State<UiState>) -> Json<Value> {
     Json(state.orch.public_config_json())
+}
+
+async fn get_searches(State(state): State<UiState>) -> Json<Value> {
+    let searches = state.orch.list_searches_with_rules();
+    Json(json!({
+        "ok": true,
+        "count": searches.len(),
+        "searches": searches,
+        "hard_ceilings": RuntimeLimits::hard_ceilings_json(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSearchRulePayload {
+    #[serde(default)]
+    brands: Vec<String>,
+    #[serde(default)]
+    sizes: Vec<String>,
+    #[serde(default)]
+    conditions: Vec<String>,
+    #[serde(default)]
+    title_include_any: Vec<String>,
+    #[serde(default)]
+    title_exclude_all: Vec<String>,
+    #[serde(default)]
+    min_price_minor: Option<i64>,
+    #[serde(default)]
+    max_price_minor: Option<i64>,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    hide_new_sellers: bool,
+    #[serde(default)]
+    min_seller_reviews: Option<u32>,
+    #[serde(default)]
+    min_seller_rating: Option<f64>,
+    #[serde(default)]
+    require_seller_info: bool,
+    #[serde(default)]
+    blocked_sellers: Vec<String>,
+    #[serde(default)]
+    max_estimated_total_minor: Option<i64>,
+    #[serde(default)]
+    estimated_shipping_minor: Option<i64>,
+    #[serde(default)]
+    highlight_words: Vec<String>,
+}
+
+async fn post_search_rules(
+    State(state): State<UiState>,
+    Path(search_id): Path<String>,
+    Json(body): Json<UpdateSearchRulePayload>,
+) -> (StatusCode, Json<Value>) {
+    let rule = RuleDef {
+        brands: body.brands,
+        sizes: body.sizes,
+        conditions: body.conditions,
+        title_include_any: body.title_include_any,
+        title_exclude_all: body.title_exclude_all,
+        min_price_minor: body.min_price_minor,
+        max_price_minor: body.max_price_minor,
+        currency: body.currency,
+        hide_new_sellers: body.hide_new_sellers,
+        min_seller_reviews: body.min_seller_reviews,
+        min_seller_rating: body.min_seller_rating,
+        require_seller_info: body.require_seller_info,
+        blocked_sellers: body.blocked_sellers,
+        max_estimated_total_minor: body.max_estimated_total_minor,
+        estimated_shipping_minor: body.estimated_shipping_minor,
+        highlight_words: body.highlight_words,
+    };
+    match state.orch.update_search_rule(&search_id, rule) {
+        Ok(saved) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "search_id": search_id,
+                "rule": saved,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
 }
 
 async fn get_limits(State(state): State<UiState>) -> Json<Value> {
@@ -942,147 +1038,274 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Magpie v2 — HFT Sniper & Control Console</title>
+<title>Magpie — Control</title>
 <style>
-  :root {
-    --bg: #0b0e14; --panel: #131823; --border: #232c3d;
-    --text: #e6edf7; --muted: #8b9bb4; --green: #22c55e;
-    --amber: #f59e0b; --red: #ef4444; --blue: #3b82f6;
-  }
-  * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
-  .top { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 18px; }
-  .title { font-size: 20px; font-weight: 700; letter-spacing: .5px; }
-  .panic-btn { background: var(--red); color: #fff; border: 0; padding: 14px 24px; font-size: 16px; font-weight: 800; border-radius: 8px; cursor: pointer; box-shadow: 0 0 24px rgba(239,68,68,.4); }
-  .panic-btn:hover { filter: brightness(1.1); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
-  .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .8px; }
-  .val { font-size: 20px; font-weight: 700; margin-top: 6px; }
-  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px; }
-  button, select, input { background: #1a2233; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 13px; }
-  button { cursor: pointer; }
-  button.primary { background: var(--green); color: #052e16; font-weight: 700; border: 0; }
-  button.warn { background: var(--amber); color: #1c1917; font-weight: 700; border: 0; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
-  th, td { border-bottom: 1px solid var(--border); padding: 8px 10px; text-align: left; }
-  th { color: var(--muted); font-weight: 600; }
-  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; margin-right: 6px; }
-  .ok { background: rgba(34,197,94,.18); color: var(--green); }
-  .bad { background: rgba(239,68,68,.18); color: var(--red); }
-  .hold { background: rgba(245,158,11,.18); color: var(--amber); }
-  .banner { border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; display: none; justify-content: space-between; align-items: center; gap: 12px; }
-  .banner.show { display: flex; }
-  .banner.err { background: rgba(239,68,68,.14); border: 1px solid var(--red); color: #fecaca; }
-  .banner.warn { background: rgba(245,158,11,.14); border: 1px solid var(--amber); color: #fde68a; }
-  .bar-7d { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; font-size: 12px; margin-bottom: 14px; }
-  .reply-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
-  .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; margin-bottom: 18px; }
+/*__SHARED_UI_CSS__*/
+.control-bar {
+  display: grid;
+  grid-template-columns: minmax(200px, 1fr) minmax(180px, 240px) auto auto auto auto;
+  gap: var(--space-1);
+  align-items: center;
+}
+.control-subrow {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+.doctor-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+.reply-form {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr) auto;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+.amt-input {
+  width: 144px !important;
+  height: var(--compact-h) !important;
+  font-size: var(--text-sm) !important;
+}
+.table-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  align-items: center;
+}
+.search-item {
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border);
+}
+.search-item:first-child { padding-top: 0; }
+.search-item:last-child { padding-bottom: 0; border-bottom: 0; }
+.search-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.search-row > div { min-width: 0; }
+.search-editor {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+.empty-row td {
+  color: var(--muted);
+  padding: var(--space-2) 0;
+}
+@media (max-width: 1023px) {
+  .control-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  table.responsive-table tr.empty-row td::before { display: none; }
+}
+@media (max-width: 640px) {
+  .control-bar, .reply-form { grid-template-columns: 1fr; }
+  .search-row { flex-direction: column; align-items: flex-start; }
+}
 </style>
 </head>
 <body>
-  <div class="top">
-    <div>
-      <div class="title">MAGPIE v2 // RUST HFT CONTROL CONSOLE</div>
-      <div class="label" id="meta">127.0.0.1 loopback only</div>
+<main class="page page--wide stack-lg">
+  <header class="page-header" style="margin-bottom:0">
+    <div class="page-title-group">
+      <h1>Magpie</h1>
+      <span class="meta-text" id="meta">Control</span>
     </div>
-    <button class="panic-btn" id="btn-panic">STOP EVERYTHING</button>
-  </div>
+    <button class="btn-danger" id="btn-panic" type="button">Stop everything</button>
+  </header>
 
-  <div class="card" id="auth-bar" style="display:flex;gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap">
-    <span class="label">Control UI Token</span>
-    <input id="ui-token-input" type="password" placeholder="Paste token from .magpie-v2-api.token" style="flex:1;min-width:260px" />
-    <button class="primary" id="btn-unlock">Unlock Console</button>
-    <span id="auth-status" style="color:var(--muted);font-size:12px">Locked</span>
-  </div>
+  <section class="surface stack-md" id="auth-bar">
+    <div class="action-row action-row--between">
+      <h2 style="margin:0">Unlock control</h2>
+      <span class="meta-text" id="auth-status">Locked</span>
+    </div>
+    <div class="input-row">
+      <input id="ui-token-input" type="password" placeholder="Paste token from .magpie-v2-api.token" aria-label="Control UI token" />
+      <button class="btn-primary" id="btn-unlock" type="button">Unlock</button>
+    </div>
+  </section>
 
-  <div class="banner err" id="err-banner"><span id="err"></span><button id="btn-err-dismiss">Dismiss</button></div>
-  <div class="banner warn" id="inflight-banner"><span id="inflight-text"></span><button id="btn-inflight-dismiss">Dismiss</button></div>
-  <div class="banner warn" id="unsettled-banner"><span id="unsettled-text"></span></div>
-  <div id="unsettled-panel"></div>
-  <div class="banner err" id="threeds-banner"><span id="threeds-text"></span><button id="btn-threeds-dismiss">Acknowledge</button></div>
+  <div class="notice notice--danger" id="err-banner" role="alert" style="margin-bottom:0"><span id="err"></span><button class="btn-compact" id="btn-err-dismiss" type="button">Dismiss</button></div>
+  <div class="notice notice--accent" id="inflight-banner" role="status" style="margin-bottom:0"><span id="inflight-text"></span><button class="btn-compact" id="btn-inflight-dismiss" type="button">Dismiss</button></div>
+  <div class="notice notice--danger" id="unsettled-banner" role="alert" style="margin-bottom:0"><span id="unsettled-text"></span></div>
+  <div class="notice notice--danger" id="threeds-banner" role="alert" style="margin-bottom:0"><span id="threeds-text"></span><button class="btn-compact" id="btn-threeds-dismiss" type="button">Acknowledge</button></div>
 
-  <div class="card bar-7d" id="bar-7d">
-    <div><span class="label">7-Day Telemetry</span></div>
-    <div id="sd-hold">FastHold: —</div>
-    <div id="sd-pay">Pay: —</div>
-    <div id="sd-p50">p50: —</div>
-    <div id="sd-spend">7d Spend: —</div>
-    <div id="sd-doctor">Doctor: —</div>
-  </div>
+  <div id="unsettled-panel" class="stack-md dynamic-slot"></div>
+  <div id="approvals" class="stack-md dynamic-slot"></div>
+  <div id="holds-panel" class="stack-md dynamic-slot"></div>
 
-  <div class="controls card">
-    <select id="mode">
-      <option value="open_instant">OpenInstant (&lt;20ms)</option>
-      <option value="fast_hold">FastHold (Multi-Tab Auto-Hold)</option>
-      <option value="prompted_pay">PromptedPay (UI Confirm)</option>
-      <option value="turbo_auto_pay">TurboAutoPay (Zero-Prompt)</option>
-    </select>
-    <input id="phrase" placeholder="Type PAY for TurboAutoPay" style="width:210px" />
-    <button class="primary" id="btn-arm">ARM ENGINE</button>
-    <button id="btn-disarm">DISARM</button>
-    <button class="warn" id="btn-clear-panic">CLEAR PANIC</button>
-    <button id="btn-clear-cooldown">CLEAR 429 / FAILURES</button>
-    <button id="btn-test-chime">TEST 3DS CHIME</button>
-    <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="chk-chime" checked /> 3DS Audio Chime</label>
-  </div>
-
-  <div id="approvals"></div>
-  <div id="holds-panel"></div>
-
-  <div class="grid">
-    <div class="card"><div class="label">State</div><div class="val" id="st-armed">—</div></div>
-    <div class="card"><div class="label">Feed &amp; Synced Searches</div><div class="val" id="st-transport">—</div></div>
-    <div class="card"><div class="label">Local Profile &amp; Tabs</div><div class="val" id="st-tabs">—</div></div>
-    <div class="card"><div class="label">Active Reserves</div><div class="val" id="st-holds">—</div></div>
-    <div class="card"><div class="label">Daily Spend (Primary Cur / Global Count)</div><div class="val" id="st-spend">—</div></div>
-    <div class="card"><div class="label">Hourly Checkouts</div><div class="val" id="st-hourly">—</div></div>
-    <div class="card"><div class="label">429 Cooldown</div><div class="val" id="st-cool">—</div></div>
-  </div>
-
-  <div class="card" style="margin-bottom:18px">
-    <div class="label">HFT Latency Breakdown (milliseconds — p50 / p95 / p99)</div>
-    <table>
-      <thead><tr><th>Stage</th><th>Count</th><th>Min ms</th><th>p50 ms</th><th>p95 ms</th><th>p99 ms</th><th>Max ms</th></tr></thead>
-      <tbody id="lat-body"></tbody>
-    </table>
-  </div>
-
-  <div class="split">
-    <div class="card">
-      <div class="label">Local Saved Reply Templates (Copy-Only — Never Auto-Sent)</div>
-      <div id="replies-list" style="margin-top:8px"></div>
-      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-        <input id="reply-label" placeholder="Label" style="width:130px" />
-        <input id="reply-body" placeholder="Reply text to copy manually..." style="flex:1;min-width:180px" />
-        <button id="btn-add-reply">Add</button>
+  <section class="surface" aria-label="Engine controls">
+    <div class="control-bar">
+      <div class="select-wrap">
+        <select id="mode" aria-label="Execution mode">
+          <option value="open_instant">Open instant</option>
+          <option value="fast_hold">Auto-reserve</option>
+          <option value="prompted_pay">Prompted pay</option>
+          <option value="turbo_auto_pay">Auto pay</option>
+        </select>
+        <svg class="select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </div>
+      <input id="phrase" type="text" placeholder="Type PAY for auto pay" aria-label="Auto pay confirmation phrase" />
+      <button class="btn-primary" id="btn-arm" type="button">Arm</button>
+      <button id="btn-disarm" type="button">Disarm</button>
+      <button id="btn-clear-panic" type="button">Clear stop</button>
+      <button id="btn-clear-cooldown" type="button">Clear cooldown</button>
+    </div>
+    <div class="control-subrow">
+      <div class="doctor-strip" id="sd-doctor"><span class="meta-text">Checkout checks: —</span></div>
+      <div class="action-row">
+        <label class="check-control"><input type="checkbox" id="chk-chime" checked /><span>3DS chime</span></label>
+        <button class="btn-compact" id="btn-test-chime" type="button">Test chime</button>
       </div>
     </div>
-    <div class="card">
-      <div class="label">Local Order Export &amp; Vinotify Reselling V3</div>
-      <div style="color:var(--muted);font-size:12px;margin:8px 0 12px">Export confirmed local orders (item, price, order ID only; zero cookies or card data).</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button id="btn-export-json">Download JSON</button>
-        <button id="btn-export-csv">Download CSV</button>
-        <button class="primary" id="btn-push-reselling">Push to Reselling V3</button>
-      </div>
-      <div id="export-msg" style="color:var(--green);font-size:12px;margin-top:10px"></div>
+  </section>
+
+  <section class="kpi-grid" aria-label="Live metrics">
+    <div class="kpi-card"><span class="kpi-label">State</span><div class="kpi-value" id="st-armed">—</div></div>
+    <div class="kpi-card"><span class="kpi-label">Feed</span><div class="kpi-value" id="st-transport">—</div></div>
+    <div class="kpi-card"><span class="kpi-label">Browser</span><div class="kpi-value" id="st-tabs">—</div></div>
+    <div class="kpi-card"><span class="kpi-label">Active holds</span><div class="kpi-value" id="st-holds">—</div></div>
+    <div class="kpi-card"><span class="kpi-label">Daily spend</span><div class="kpi-value" id="st-spend">—</div></div>
+    <div class="kpi-card"><span class="kpi-label">Hourly checkouts</span><div class="kpi-value" id="st-hourly">—</div></div>
+    <div class="kpi-card"><span class="kpi-label">Cooldown</span><div class="kpi-value" id="st-cool">—</div></div>
+    <div class="kpi-card">
+      <span class="kpi-label">7-day spend</span>
+      <div class="kpi-value" id="sd-spend">—</div>
     </div>
+  </section>
+
+  <section class="surface" id="searches-section">
+    <div class="action-row action-row--between" style="margin-bottom:var(--space-2)">
+      <h2 style="margin:0">Searches</h2>
+      <span class="meta-text" id="searches-count">0 synced</span>
+    </div>
+    <div id="searches-list"><div class="meta-text">No synced searches yet</div></div>
+  </section>
+
+  <section class="surface">
+    <div class="action-row action-row--between" style="margin-bottom:var(--space-2)">
+      <h2 style="margin:0">Recent attempts</h2>
+      <div class="action-row">
+        <span class="meta-text" id="sd-hold">Holds: —</span>
+        <span class="meta-text" id="sd-pay">Paid: —</span>
+        <span class="meta-text" id="sd-p50">Median: —</span>
+      </div>
+    </div>
+    <div class="data-table-wrap">
+      <table class="responsive-table">
+        <thead><tr><th>Time</th><th>Market</th><th>Item</th><th>Mode</th><th>State</th><th>Price / total</th><th>Reason</th><th>Actions</th></tr></thead>
+        <tbody id="att-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="grid-2" style="align-items:start">
+    <section class="surface">
+      <h2>Saved replies</h2>
+      <div id="replies-list"></div>
+      <div class="reply-form">
+        <input id="reply-label" type="text" placeholder="Label" aria-label="Reply label" />
+        <input id="reply-body" type="text" placeholder="Reply text" aria-label="Reply body" />
+        <button id="btn-add-reply" type="button">Add</button>
+      </div>
+    </section>
+
+    <section class="surface stack-md">
+      <h2 style="margin:0">Order export</h2>
+      <div class="action-row">
+        <button id="btn-export-json" type="button">JSON</button>
+        <button id="btn-export-csv" type="button">CSV</button>
+        <button class="btn-primary" id="btn-push-reselling" type="button">Push to Reselling</button>
+      </div>
+      <div class="meta-text" id="export-msg"></div>
+    </section>
   </div>
 
-  <div class="card">
-    <div class="label">Recent Attempts &amp; Reconciliation</div>
-    <table>
-      <thead><tr><th>Time</th><th>Market</th><th>Item</th><th>Mode</th><th>State</th><th>Price / Total</th><th>Reason</th><th>Actions</th></tr></thead>
-      <tbody id="att-body"></tbody>
-    </table>
-  </div>
+  <section class="surface">
+    <h2>Latency (ms)</h2>
+    <div class="data-table-wrap">
+      <table class="responsive-table">
+        <thead><tr><th>Stage</th><th>Count</th><th>Min</th><th>p50</th><th>p95</th><th>p99</th><th>Max</th></tr></thead>
+        <tbody id="lat-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
 
 <script>
 let UI_TOKEN = "";
 const fmtMoney = (m, c) => m == null ? "—" : `${(m/100).toFixed(2)} ${c||""}`;
+const MODE_LABELS = {
+  open_instant: "Open instant",
+  fast_hold: "Auto-reserve",
+  prompted_pay: "Prompted pay",
+  turbo_auto_pay: "Auto pay"
+};
+const TRANSPORT_LABELS = {
+  sse: "Live stream",
+  batch_long_poll: "Polling",
+  webhook: "Webhook"
+};
+const MARKET_CURRENCY = {
+  UK: "GBP", US: "USD", AU: "AUD", PL: "PLN", CZ: "CZK",
+  HU: "HUF", RO: "RON", SE: "SEK", DK: "DKK"
+};
+const marketCurrency = (code) => MARKET_CURRENCY[String(code || "").toUpperCase()] || "EUR";
+const fmtMode = (m) => MODE_LABELS[m] || String(m || "—").replace(/_/g, " ");
+const fmtTransport = (t) => TRANSPORT_LABELS[t] || String(t || "—").replace(/_/g, " ");
+const fmtCode = (s) => {
+  if (!s) return "—";
+  const clean = String(s).replace(/_/g, " ");
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+};
+function formatMinorInput(minor) {
+  if (minor == null) return "";
+  return (minor / 100).toFixed(2);
+}
+function parseMajorInput(raw) {
+  const trimmed = String(raw || "").trim().replace(/^[£€$\s]+|[£€$\s]+$/g, "");
+  if (!trimmed) return { ok: true, value: null };
+  const normalized = trimmed.replace(",", ".");
+  if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) {
+    return { ok: false, error: `Invalid amount "${trimmed}". Use a number such as 35 or 35.50.` };
+  }
+  const parts = normalized.split(".");
+  const whole = Number(parts[0]);
+  const frac = parts[1] ? Number(parts[1].padEnd(2, "0")) : 0;
+  const minor = whole * 100 + frac;
+  if (!Number.isSafeInteger(minor) || minor <= 0) {
+    return { ok: false, error: "Amount must be greater than 0." };
+  }
+  return { ok: true, value: minor };
+}
+function parseWordsInput(raw) {
+  const out = [];
+  for (const piece of String(raw || "").split(",")) {
+    const w = piece.trim();
+    if (w && !out.some((x) => x.toLowerCase() === w.toLowerCase())) out.push(w);
+  }
+  return out;
+}
+function cell(label, text, cls) {
+  const td = el("td", text, cls);
+  td.setAttribute("data-label", label);
+  return td;
+}
 let chimeEnabled = true;
 let savedReplies = [];
+let syncedSearches = [];
+let lastSearchesJson = "";
+let editingSearchId = null;
+let modeSelectDirty = false;
 let eventSource = null;
 const reconcileDrafts = new Map();
 
@@ -1105,7 +1328,7 @@ async function initTokenFromSessionOrFragment() {
       } else {
         UI_TOKEN = (sessionStorage.getItem("magpie_ui_token") || "").trim();
         if (!UI_TOKEN) {
-          showError("Launch code expired or already used — paste token from .magpie-v2-api.token.");
+          showError("Launch code expired — paste the token from .magpie-v2-api.token.");
         }
       }
       updateAuthBar();
@@ -1117,13 +1340,14 @@ async function initTokenFromSessionOrFragment() {
 }
 
 function updateAuthBar() {
+  const bar = document.getElementById("auth-bar");
   const statusEl = document.getElementById("auth-status");
   if (UI_TOKEN) {
-    statusEl.textContent = "Unlocked (session memory)";
-    statusEl.style.color = "var(--green)";
+    bar.classList.add("hidden");
+    statusEl.textContent = "Unlocked";
   } else {
-    statusEl.textContent = "Locked — paste token from .magpie-v2-api.token";
-    statusEl.style.color = "var(--amber)";
+    bar.classList.remove("hidden");
+    statusEl.textContent = "Locked";
   }
 }
 
@@ -1140,13 +1364,13 @@ function connectEventStream() {
       try {
         const data = JSON.parse(ev.data || "{}");
         const p = data.payload || {};
-        document.getElementById("threeds-text").textContent = `3DS BANK CHECK REQUIRED: ${p.title || p.item_id || "Order"} (${fmtMoney(p.final_total_minor, p.currency)}) — complete verification in Chrome, then reconcile below.`;
+        document.getElementById("threeds-text").textContent = `Bank verification required: ${p.title || p.item_id || "Order"} (${fmtMoney(p.final_total_minor, p.currency)}). Finish in Chrome, then reconcile below.`;
         document.getElementById("threeds-banner").classList.add("show");
         if (p.audio_chime !== false) playThreeDsChime();
       } catch {}
       refresh();
     });
-    ["attempt_completed","panic","armed","disarmed","approval_requested","rate_limit_cooldown","hold_opened","hold_released","searches_synced","limits_updated","attempt_reconciled","persistence_error"].forEach(ev => eventSource.addEventListener(ev, () => refresh()));
+    ["attempt_completed","panic","armed","disarmed","approval_requested","rate_limit_cooldown","hold_opened","hold_released","searches_synced","search_rule_updated","limits_updated","attempt_reconciled","persistence_error"].forEach(ev => eventSource.addEventListener(ev, () => refresh()));
   } catch {}
 }
 
@@ -1159,6 +1383,7 @@ document.getElementById("btn-unlock").addEventListener("click", () => {
   updateAuthBar();
   connectEventStream();
   loadReplies();
+  loadSearches(true);
   refresh();
 });
 document.getElementById("btn-inflight-dismiss").addEventListener("click", () => {
@@ -1243,16 +1468,20 @@ document.getElementById("btn-panic").addEventListener("click", async () => {
   await api("/api/panic", "POST", { reason: "ui_panic_button" });
   refresh();
 });
+document.getElementById("mode").addEventListener("change", () => {
+  modeSelectDirty = true;
+});
 document.getElementById("btn-arm").addEventListener("click", async () => {
   const mode = document.getElementById("mode").value;
   const confirm_phrase = document.getElementById("phrase").value || null;
+  modeSelectDirty = false;
   await api("/api/arm", "POST", { mode, confirm_phrase });
   refresh();
 });
 document.getElementById("btn-disarm").addEventListener("click", async () => {
   const res = await api("/api/disarm", "POST");
   if (res.ok && res.data && (res.data.in_flight_pay_dispatches || 0) > 0) {
-    document.getElementById("inflight-text").textContent = `WARNING: ${res.data.in_flight_pay_dispatches} payment dispatch(es) were already past cancellation when disarm completed. Check Chrome and reconcile below.`;
+    document.getElementById("inflight-text").textContent = `${res.data.in_flight_pay_dispatches} payment dispatch(es) were already in flight. Check Chrome and reconcile below.`;
     document.getElementById("inflight-banner").classList.add("show");
   }
   refresh();
@@ -1291,29 +1520,31 @@ document.getElementById("btn-export-csv").addEventListener("click", () => downlo
 document.getElementById("btn-push-reselling").addEventListener("click", async () => {
   const r = await api("/api/orders/push-reselling", "POST");
   if (r.ok) {
-    document.getElementById("export-msg").textContent = `Pushed ${r.data.pushed} order(s) to Reselling V3.`;
+    document.getElementById("export-msg").textContent = `Pushed ${r.data.pushed} order(s).`;
   }
 });
 
 function renderReplies() {
   const list = document.getElementById("replies-list");
   list.replaceChildren();
+  if (!savedReplies.length) {
+    list.appendChild(el("div", "No saved replies", "meta-text"));
+    return;
+  }
   for (const tpl of savedReplies) {
-    const row = el("div", null, "reply-row");
+    const row = el("div", null, "list-row");
     const info = document.createElement("div");
-    info.appendChild(el("strong", tpl.label));
-    const txt = el("div", tpl.body);
-    txt.style.color = "var(--muted)";
-    txt.style.fontSize = "12px";
-    info.appendChild(txt);
+    info.appendChild(el("div", tpl.label, "row-title"));
+    info.appendChild(el("div", tpl.body, "meta-text"));
     row.appendChild(info);
-    const btns = document.createElement("div");
-    const copyBtn = el("button", "Copy");
-    copyBtn.style.marginRight = "6px";
+    const btns = el("div", null, "table-actions");
+    const copyBtn = el("button", "Copy", "btn-compact");
+    copyBtn.type = "button";
     copyBtn.addEventListener("click", async () => {
       try { await navigator.clipboard.writeText(tpl.body); copyBtn.textContent = "Copied"; setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200); } catch {}
     });
-    const delBtn = el("button", "Remove");
+    const delBtn = el("button", "Remove", "btn-compact");
+    delBtn.type = "button";
     delBtn.addEventListener("click", async () => {
       const next = savedReplies.filter(x => x.id !== tpl.id);
       const r = await api("/api/saved-replies", "POST", { templates: next });
@@ -1348,6 +1579,212 @@ async function loadReplies() {
   }
 }
 
+function searchSummaryText(s) {
+  const cur = (s.markets && s.markets.length > 0) ? marketCurrency(s.markets[0]) : "GBP";
+  const r = s.rule || {};
+  const parts = [];
+  if (s.markets && s.markets.length > 0) {
+    parts.push(s.markets.join(", "));
+  } else {
+    parts.push("All markets");
+  }
+  const rules = [];
+  if (r.max_price_minor != null) rules.push(`Max ${fmtMoney(r.max_price_minor, cur)}`);
+  if (r.max_estimated_total_minor != null) rules.push(`Checkout ${fmtMoney(r.max_estimated_total_minor, cur)}`);
+  if (Array.isArray(r.title_exclude_all) && r.title_exclude_all.length > 0) {
+    rules.push(`Block: ${r.title_exclude_all.join(", ")}`);
+  }
+  if (Array.isArray(r.title_include_any) && r.title_include_any.length > 0) {
+    rules.push(`Require: ${r.title_include_any.join(", ")}`);
+  }
+  if (r.hide_new_sellers) rules.push("Hide new sellers");
+  if (r.min_seller_reviews != null) rules.push(`Min ${r.min_seller_reviews} reviews`);
+  if (r.min_seller_rating != null) rules.push(`Min ${Number(r.min_seller_rating).toFixed(1)} rating`);
+  parts.push(rules.length > 0 ? rules.join(" · ") : "No limits set");
+  return parts.join(" · ");
+}
+
+function renderSearches() {
+  const list = document.getElementById("searches-list");
+  const countEl = document.getElementById("searches-count");
+  const syncedCount = syncedSearches.filter((s) => s.synced).length;
+  countEl.textContent = `${syncedCount} synced`;
+  list.replaceChildren();
+  if (!syncedSearches.length) {
+    list.appendChild(el("div", "No synced searches yet", "meta-text"));
+    return;
+  }
+  for (const s of syncedSearches) {
+    const item = el("div", null, "search-item");
+    const row = el("div", null, "search-row");
+    const info = document.createElement("div");
+    info.appendChild(el("div", s.name || `Search #${s.id}`, "row-title"));
+    info.appendChild(el("div", searchSummaryText(s), "meta-text"));
+    row.appendChild(info);
+
+    const isOpen = editingSearchId === s.id;
+    const btnEdit = el("button", isOpen ? "Close" : "Edit", "btn-compact");
+    btnEdit.type = "button";
+    btnEdit.addEventListener("click", () => {
+      editingSearchId = isOpen ? null : s.id;
+      renderSearches();
+    });
+    row.appendChild(btnEdit);
+    item.appendChild(row);
+
+    if (isOpen) {
+      const cur = (s.markets && s.markets.length > 0) ? marketCurrency(s.markets[0]) : "GBP";
+      const r = s.rule || {};
+      const ed = el("div", null, "search-editor stack-md");
+      const grid = el("div", null, "grid-2");
+
+      const mkField = (labelText, idSuffix, value, placeholder, inputMode) => {
+        const f = el("div", null, "field");
+        const fid = `sr-${s.id}-${idSuffix}`;
+        const lbl = el("label", labelText, "field-label");
+        lbl.setAttribute("for", fid);
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.id = fid;
+        inp.value = value;
+        inp.placeholder = placeholder;
+        if (inputMode) inp.setAttribute("inputmode", inputMode);
+        f.appendChild(lbl);
+        f.appendChild(inp);
+        return { field: f, input: inp };
+      };
+
+      const fMaxPrice = mkField(`Max item price (${cur})`, "max-price", formatMinorInput(r.max_price_minor), "No limit", "decimal");
+      const fMaxTotal = mkField(`Max checkout total (${cur})`, "max-total", formatMinorInput(r.max_estimated_total_minor), "No limit", "decimal");
+      const fExclude = mkField("Blocked title words", "exclude", (r.title_exclude_all || []).join(", "), "fake, replica, damaged", null);
+      const fInclude = mkField("Required title words", "include", (r.title_include_any || []).join(", "), "Optional, comma-separated", null);
+      const fMinRev = mkField("Min seller reviews", "reviews", r.min_seller_reviews != null ? String(r.min_seller_reviews) : "", "Any", "numeric");
+      const fMinRat = mkField("Min seller rating", "rating", r.min_seller_rating != null ? String(r.min_seller_rating) : "", "0.0 to 5.0", "decimal");
+
+      grid.appendChild(fMaxPrice.field);
+      grid.appendChild(fMaxTotal.field);
+      grid.appendChild(fExclude.field);
+      grid.appendChild(fInclude.field);
+      grid.appendChild(fMinRev.field);
+      grid.appendChild(fMinRat.field);
+      ed.appendChild(grid);
+
+      const chkWrap = el("label", null, "check-control");
+      const chkNew = document.createElement("input");
+      chkNew.type = "checkbox";
+      chkNew.checked = Boolean(r.hide_new_sellers);
+      chkWrap.appendChild(chkNew);
+      chkWrap.appendChild(el("span", "Hide new sellers"));
+      ed.appendChild(chkWrap);
+
+      const acts = el("div", null, "action-row");
+      const bSave = el("button", "Save", "btn-primary");
+      bSave.type = "button";
+      bSave.addEventListener("click", async () => {
+        showError("");
+        const pPrice = parseMajorInput(fMaxPrice.input.value);
+        if (!pPrice.ok) { showError(pPrice.error); return; }
+        const pTotal = parseMajorInput(fMaxTotal.input.value);
+        if (!pTotal.ok) { showError(pTotal.error); return; }
+        const revRaw = fMinRev.input.value.trim();
+        let minRev = null;
+        if (revRaw !== "") {
+          if (!/^\d+$/.test(revRaw)) { showError("Min seller reviews must be a whole number."); return; }
+          minRev = Number(revRaw);
+        }
+        const ratRaw = fMinRat.input.value.trim().replace(",", ".");
+        let minRat = null;
+        if (ratRaw !== "") {
+          const parsed = Number(ratRaw);
+          if (!Number.isFinite(parsed) || parsed < 0 || parsed > 5) {
+            showError("Min seller rating must be between 0 and 5.");
+            return;
+          }
+          minRat = parsed;
+        }
+        const payload = {
+          brands: r.brands || [],
+          sizes: r.sizes || [],
+          conditions: r.conditions || [],
+          title_include_any: parseWordsInput(fInclude.input.value),
+          title_exclude_all: parseWordsInput(fExclude.input.value),
+          min_price_minor: r.min_price_minor != null ? r.min_price_minor : null,
+          max_price_minor: pPrice.value,
+          currency: r.currency || null,
+          hide_new_sellers: Boolean(chkNew.checked),
+          min_seller_reviews: minRev,
+          min_seller_rating: minRat,
+          require_seller_info: Boolean(r.require_seller_info),
+          blocked_sellers: r.blocked_sellers || [],
+          max_estimated_total_minor: pTotal.value,
+          estimated_shipping_minor: r.estimated_shipping_minor != null ? r.estimated_shipping_minor : null,
+          highlight_words: r.highlight_words || []
+        };
+        const res = await api(`/api/searches/${encodeURIComponent(s.id)}/rules`, "POST", payload);
+        if (res.ok) {
+          editingSearchId = null;
+          await loadSearches(true);
+        }
+      });
+
+      const bClear = el("button", "Clear");
+      bClear.type = "button";
+      bClear.addEventListener("click", async () => {
+        showError("");
+        const payload = {
+          brands: r.brands || [],
+          sizes: r.sizes || [],
+          conditions: r.conditions || [],
+          title_include_any: [],
+          title_exclude_all: [],
+          min_price_minor: r.min_price_minor != null ? r.min_price_minor : null,
+          max_price_minor: null,
+          currency: r.currency || null,
+          hide_new_sellers: false,
+          min_seller_reviews: null,
+          min_seller_rating: null,
+          require_seller_info: Boolean(r.require_seller_info),
+          blocked_sellers: r.blocked_sellers || [],
+          max_estimated_total_minor: null,
+          estimated_shipping_minor: r.estimated_shipping_minor != null ? r.estimated_shipping_minor : null,
+          highlight_words: r.highlight_words || []
+        };
+        const res = await api(`/api/searches/${encodeURIComponent(s.id)}/rules`, "POST", payload);
+        if (res.ok) {
+          editingSearchId = null;
+          await loadSearches(true);
+        }
+      });
+
+      const bCancel = el("button", "Cancel");
+      bCancel.type = "button";
+      bCancel.addEventListener("click", () => {
+        editingSearchId = null;
+        renderSearches();
+      });
+
+      acts.appendChild(bSave);
+      acts.appendChild(bClear);
+      acts.appendChild(bCancel);
+      ed.appendChild(acts);
+      item.appendChild(ed);
+    }
+
+    list.appendChild(item);
+  }
+}
+
+async function loadSearches(forceRender = false) {
+  const r = await api("/api/searches", "GET", null, true);
+  if (!r.ok || !r.data || !Array.isArray(r.data.searches)) return;
+  const serialized = JSON.stringify(r.data.searches);
+  syncedSearches = r.data.searches;
+  if (forceRender || (editingSearchId === null && serialized !== lastSearchesJson)) {
+    lastSearchesJson = serialized;
+    renderSearches();
+  }
+}
+
 async function refresh() {
   const [stRes, latRes, attRes] = await Promise.all([
     api("/api/status", "GET", null, true),
@@ -1357,18 +1794,17 @@ async function refresh() {
   if (!stRes.ok || !stRes.data || typeof stRes.data.armed !== "boolean" || !stRes.data.daily_usage) {
     const armedNode = document.getElementById("st-armed");
     armedNode.replaceChildren();
-    armedNode.appendChild(el("span", "STATUS UNKNOWN", "pill bad"));
+    armedNode.appendChild(el("span", "Status unknown", "status-tag status-tag--danger"));
     if (stRes.status === 401 || stRes.status === 403) {
-      const statusEl = document.getElementById("auth-status");
-      statusEl.textContent = "Locked — re-unlock required (HTTP " + stRes.status + ")";
-      statusEl.style.color = "var(--red)";
+      document.getElementById("auth-bar").classList.remove("hidden");
+      document.getElementById("auth-status").textContent = "Unlock required";
       if (eventSource) {
         try { eventSource.close(); } catch {}
         eventSource = null;
       }
-      showError("Control UI session unauthorized — unlock again with token from .magpie-v2-api.token. Daemon state is unknown.");
+      showError("Session unauthorized — unlock again with token from .magpie-v2-api.token.");
     } else {
-      showError((stRes.data && stRes.data.error) || `Status refresh failed (HTTP ${stRes.status}). Daemon state is unknown.`);
+      showError((stRes.data && stRes.data.error) || `Status refresh failed (HTTP ${stRes.status}).`);
     }
     return;
   }
@@ -1376,36 +1812,34 @@ async function refresh() {
   const lat = (latRes.ok && latRes.data) ? latRes.data : { stages: [] };
   const att = (attRes.ok && attRes.data) ? attRes.data : { attempts: [] };
 
-  document.getElementById("meta").textContent = `v${st.tool_version} · profile ${st.active_profile} (127.0.0.1:${st.debug_port}) · 3DS ${st.three_ds_action} · MCP ${st.mcp_enabled ? "ON" : "OFF"} · markets: ${(st.markets||[]).join(",")}`;
+  const marketsList = st.markets || [];
+  const marketLabel = marketsList.length >= 27 ? "All markets" : marketsList.join(", ");
+  document.getElementById("meta").textContent = `v${st.tool_version} · ${marketLabel} · ${st.active_profile}`;
+  if (!modeSelectDirty && st.mode) {
+    document.getElementById("mode").value = st.mode;
+  }
 
   const unBanner = document.getElementById("unsettled-banner");
   const unPanel = document.getElementById("unsettled-panel");
   unPanel.replaceChildren();
   const unsettledRows = st.unsettled_attempts || [];
   if ((st.unsettled_payments || 0) > 0 || unsettledRows.length > 0) {
-    document.getElementById("unsettled-text").textContent = `${st.unsettled_payments || unsettledRows.length} unsettled payment(s) require reconciliation below before buying can arm again.`;
+    document.getElementById("unsettled-text").textContent = `${st.unsettled_payments || unsettledRows.length} unsettled payment(s) require reconciliation before arming.`;
     unBanner.classList.add("show");
     if (unsettledRows.length > 0) {
-      const wrap = el("div", null, "card");
-      wrap.style.borderColor = "var(--amber)";
-      wrap.style.marginBottom = "14px";
-      wrap.appendChild(el("div", `Unsettled Payments Requiring Reconciliation (${unsettledRows.length})`, "label"));
+      const wrap = el("section", null, "surface");
+      wrap.appendChild(el("h2", `Unsettled payments (${unsettledRows.length})`));
       for (const u of unsettledRows) {
-        const row = el("div", null, "reply-row");
+        const row = el("div", null, "list-row");
         const info = document.createElement("div");
-        info.appendChild(el("strong", `[${u.market}] ${u.title || u.item_id} (${u.state}) — ${fmtMoney(u.final_total_minor != null ? u.final_total_minor : u.item_price_minor, u.currency)}`));
-        const sub = el("div", `Attempt ${u.attempt_id.slice(0, 8)} · Item #${u.item_id} · Reason: ${u.reason || "—"}`);
-        sub.style.color = "var(--muted)";
-        sub.style.fontSize = "12px";
-        info.appendChild(sub);
+        info.appendChild(el("div", `[${u.market}] ${u.title || u.item_id} — ${fmtMoney(u.final_total_minor != null ? u.final_total_minor : u.item_price_minor, u.currency)}`, "row-title"));
+        info.appendChild(el("div", `${fmtCode(u.state)} · #${u.item_id} · ${fmtCode(u.reason)}`, "meta-text"));
         row.appendChild(info);
-        const acts = document.createElement("div");
-        acts.style.display = "flex";
-        acts.style.gap = "6px";
-        acts.style.alignItems = "center";
+        const acts = el("div", null, "table-actions");
         const amtInput = document.createElement("input");
-        amtInput.placeholder = "Actual total (minor)";
-        amtInput.style.width = "145px";
+        amtInput.type = "text";
+        amtInput.className = "amt-input";
+        amtInput.placeholder = "Total (minor)";
         if (reconcileDrafts.has(u.attempt_id)) {
           amtInput.value = reconcileDrafts.get(u.attempt_id);
         } else if (u.final_total_minor != null) {
@@ -1414,18 +1848,19 @@ async function refresh() {
         amtInput.addEventListener("input", () => {
           reconcileDrafts.set(u.attempt_id, amtInput.value);
         });
-        const bPaid = el("button", "Paid", "primary");
+        const bPaid = el("button", "Paid", "btn-primary btn-compact");
+        bPaid.type = "button";
         bPaid.addEventListener("click", async () => {
           const rawAmt = amtInput.value.trim();
           const payload = { confirmed_paid: true };
           if (rawAmt !== "") {
             if (!/^\d+$/.test(rawAmt)) {
-              showError("Actual total must be a whole integer in minor units (e.g. 2469)");
+              showError("Total must be a whole integer in minor units (e.g. 2469).");
               return;
             }
             const parsedAmt = Number(rawAmt);
             if (!Number.isSafeInteger(parsedAmt) || parsedAmt <= 0) {
-              showError("Actual total must be a positive integer in minor units");
+              showError("Total must be a positive integer in minor units.");
               return;
             }
             payload.final_total_minor = parsedAmt;
@@ -1434,7 +1869,8 @@ async function refresh() {
           if (r.ok) reconcileDrafts.delete(u.attempt_id);
           refresh();
         });
-        const bNot = el("button", "Not Paid");
+        const bNot = el("button", "Not paid", "btn-compact");
+        bNot.type = "button";
         bNot.addEventListener("click", async () => {
           const r = await api(`/api/reconcile/${encodeURIComponent(u.attempt_id)}`, "POST", { confirmed_paid: false });
           if (r.ok) reconcileDrafts.delete(u.attempt_id);
@@ -1452,79 +1888,76 @@ async function refresh() {
     unBanner.classList.remove("show");
   }
 
-  // 7-Day Telemetry Summary Bar
   const sd = st.seven_day || {};
-  document.getElementById("sd-hold").textContent = `FastHold 7d: ${sd.fast_hold_held || 0}/${sd.fast_hold_attempts || 0} held`;
-  document.getElementById("sd-pay").textContent = `Pay 7d: ${sd.pay_succeeded || 0}/${(sd.prompted_pay_attempts || 0) + (sd.turbo_pay_attempts || 0)} paid`;
-  const p50Chk = sd.p50_ingest_to_checkout_ms != null ? `${Number(sd.p50_ingest_to_checkout_ms).toFixed(1)}ms chk` : "—";
-  const p50Pay = sd.p50_ingest_to_pay_ms != null ? `${Number(sd.p50_ingest_to_pay_ms).toFixed(1)}ms pay` : "—";
-  document.getElementById("sd-p50").textContent = `p50: ${p50Chk} / ${p50Pay}`;
-  document.getElementById("sd-spend").textContent = `7d Committed: ${fmtMoney(sd.spend_7d_minor || 0, sd.currency)} (today ${fmtMoney(sd.spend_today_committed_minor || 0, sd.currency)} + res ${fmtMoney(sd.spend_today_reserved_minor || 0, sd.currency)} / ${fmtMoney(sd.daily_cap_minor || 0, sd.currency)})`;
+  document.getElementById("sd-hold").textContent = `7d holds: ${sd.fast_hold_held || 0}/${sd.fast_hold_attempts || 0}`;
+  document.getElementById("sd-pay").textContent = `7d paid: ${sd.pay_succeeded || 0}/${(sd.prompted_pay_attempts || 0) + (sd.turbo_pay_attempts || 0)}`;
+  const p50Chk = sd.p50_ingest_to_checkout_ms != null ? `${Number(sd.p50_ingest_to_checkout_ms).toFixed(0)} ms` : "—";
+  document.getElementById("sd-p50").textContent = `Median checkout: ${p50Chk}`;
+  document.getElementById("sd-spend").textContent = fmtMoney(sd.spend_7d_minor || 0, sd.currency);
 
   const docNode = document.getElementById("sd-doctor");
   docNode.replaceChildren();
-  docNode.appendChild(el("span", "Doctor: "));
-  for (const d of (st.doctor_status || [])) {
-    const label = `${d.market} H:${d.hold_current ? "OK" : "NO"} P:${d.pay_current ? "OK" : "NO"}`;
-    docNode.appendChild(el("span", label, d.pay_current ? "pill ok" : (d.hold_current ? "pill hold" : "pill bad")));
+  docNode.appendChild(el("span", "Checkout checks:", "meta-text"));
+  const allDocs = st.doctor_status || [];
+  const activeSet = new Set(st.active_markets || []);
+  let visibleDocs = marketsList.length >= 27
+    ? allDocs.filter((d) => activeSet.has(d.market) || d.hold_current || d.pay_current)
+    : allDocs;
+  if (visibleDocs.length === 0 && allDocs.length > 0) {
+    const uk = allDocs.find((d) => d.market === "UK") || allDocs[0];
+    visibleDocs = [uk];
+  }
+  for (const d of visibleDocs) {
+    const cls = d.pay_current ? "status-tag status-tag--accent" : (d.hold_current ? "status-tag" : "status-tag status-tag--danger");
+    const label = d.pay_current ? `${d.market} · Pay ready` : (d.hold_current ? `${d.market} · Hold ready` : `${d.market} · Check needed`);
+    docNode.appendChild(el("span", label, cls));
   }
 
   const armedNode = document.getElementById("st-armed");
   armedNode.replaceChildren();
-  if (st.panic_active) armedNode.appendChild(el("span", "PANIC STOP", "pill bad"));
-  else if (st.armed) armedNode.appendChild(el("span", `ARMED (${st.mode})`, "pill ok"));
-  else armedNode.appendChild(el("span", "DISARMED", "pill hold"));
+  if (st.panic_active) armedNode.appendChild(el("span", "Stopped", "status-tag status-tag--danger"));
+  else if (st.armed) armedNode.appendChild(el("span", `Armed · ${fmtMode(st.mode)}`, "status-tag status-tag--accent"));
+  else armedNode.appendChild(el("span", "Disarmed", "status-tag"));
 
   document.getElementById("st-transport").textContent = st.feed_blocked
-    ? `FEED BLOCKED (${st.auth_error || "401/403"})`
-    : `${st.transport || "—"} · ${st.synced_search_count || 0} search(es)`;
-  document.getElementById("st-tabs").textContent = `${st.active_profile} · ${st.warm_tab_count} warm`;
+    ? `Blocked (${st.auth_error || "401"})`
+    : `${fmtTransport(st.transport)} (${st.synced_search_count || 0})`;
+  document.getElementById("st-tabs").textContent = `${st.warm_tab_count} warm`;
   const holds = st.active_holds || [];
   document.getElementById("st-holds").textContent = `${holds.length} / ${st.max_active_holds || 6}`;
-  document.getElementById("st-spend").textContent = `${(st.daily_usage.total_spend_minor/100).toFixed(2)} / ${(st.max_daily_spend_minor/100).toFixed(2)} (${st.daily_usage.total_count}/${st.max_daily_count})`;
+  const spendCur = (st.daily_usage && st.daily_usage.currency) || (sd && sd.currency) || "";
+  document.getElementById("st-spend").textContent = fmtMoney(st.daily_usage.total_spend_minor, spendCur);
   document.getElementById("st-hourly").textContent = `${st.hourly_checkouts} / ${st.max_hourly_checkouts}`;
-  document.getElementById("st-cool").textContent = st.cooldown.active ? `${st.cooldown.remaining_seconds}s (${st.cooldown.reason||"429"})` : "Clear";
+  document.getElementById("st-cool").textContent = st.cooldown.active ? `${st.cooldown.remaining_seconds}s` : "Clear";
+  loadSearches(false);
 
-  // Active Held Checkouts (FastHold Auto-Reserve) with Focus / Release buttons
   const holdsDiv = document.getElementById("holds-panel");
   holdsDiv.replaceChildren();
   if (holds.length > 0) {
-    const wrap = el("div", null, "card");
-    wrap.style.borderColor = "var(--green)";
-    wrap.style.marginBottom = "14px";
-    wrap.appendChild(el("div", `Active Auto-Reserve Checkouts (${holds.length}/${st.max_active_holds || 6})`, "label"));
+    const wrap = el("section", null, "surface");
+    wrap.appendChild(el("h2", `Active holds (${holds.length}/${st.max_active_holds || 6})`));
     for (const h of holds) {
-      const row = el("div", null, "reply-row");
+      const row = el("div", null, "list-row");
       const info = document.createElement("div");
       const rem = h.expires_at ? Math.max(0, Math.floor((Date.parse(h.expires_at) - Date.now()) / 1000)) : null;
-      const ttlTxt = rem != null ? ` · expires ${rem}s` : "";
-      info.appendChild(el("strong", `[${h.market}] ${h.title || h.item_id} — ${fmtMoney(h.total_minor, h.currency)}`));
-      if (h.highlighted_words && h.highlighted_words.length > 0) {
-        const badgeWrap = document.createElement("span");
-        badgeWrap.style.marginLeft = "8px";
-        for (const w of h.highlighted_words) {
-          badgeWrap.appendChild(el("span", w, "pill bad"));
-        }
-        info.appendChild(badgeWrap);
-      }
-      const sub = el("div", `Item #${h.item_id} · list ${fmtMoney(h.item_price_minor, h.currency)}${ttlTxt}`);
-      sub.style.color = "var(--muted)";
-      sub.style.fontSize = "12px";
-      info.appendChild(sub);
+      const ttlTxt = rem != null ? ` · ${rem}s left` : "";
+      info.appendChild(el("div", `[${h.market}] ${h.title || h.item_id} — ${fmtMoney(h.total_minor, h.currency)}`, "row-title"));
+      info.appendChild(el("div", `#${h.item_id} · list ${fmtMoney(h.item_price_minor, h.currency)}${ttlTxt}`, "meta-text"));
       row.appendChild(info);
-      const btns = document.createElement("div");
-      const bFocus = el("button", "Focus Tab", "primary");
-      bFocus.style.marginRight = "6px";
+      const btns = el("div", null, "table-actions");
+      const bFocus = el("button", "Focus", "btn-primary btn-compact");
+      bFocus.type = "button";
       bFocus.addEventListener("click", async () => { await api(`/api/holds/${encodeURIComponent(h.attempt_id)}/focus`, "POST"); refresh(); });
-      const bPaid = el("button", "Record Paid");
-      bPaid.style.marginRight = "6px";
+      const bPaid = el("button", "Record paid", "btn-compact");
+      bPaid.type = "button";
       bPaid.addEventListener("click", async () => {
         const payload = { confirmed_paid: true };
         if (h.total_minor != null && h.total_minor > 0) payload.final_total_minor = h.total_minor;
         await api(`/api/reconcile/${encodeURIComponent(h.attempt_id)}`, "POST", payload);
         refresh();
       });
-      const bRel = el("button", "Release / Close");
+      const bRel = el("button", "Release", "btn-compact");
+      bRel.type = "button";
       bRel.addEventListener("click", async () => { await api(`/api/holds/${encodeURIComponent(h.attempt_id)}/release`, "POST"); refresh(); });
       btns.appendChild(bFocus);
       btns.appendChild(bPaid);
@@ -1535,72 +1968,91 @@ async function refresh() {
     holdsDiv.appendChild(wrap);
   }
 
-  // Approvals rendered purely via createElement + textContent + addEventListener
   const appDiv = document.getElementById("approvals");
   appDiv.replaceChildren();
   for (const p of (st.pending_approvals || [])) {
-    const card = el("div", null, "card");
-    card.style.borderColor = "var(--amber)";
-    card.style.marginBottom = "14px";
-    card.appendChild(el("div", "PromptedPay Confirmation Required", "label"));
-    const line = el("div", `${p.title} (${p.item_id}) — Total: ${fmtMoney(p.total_minor, p.currency)} (Item ${fmtMoney(p.item_price_minor, p.currency)} + Post ${fmtMoney(p.postage_minor, p.currency)} + Fee ${fmtMoney(p.fee_minor, p.currency)}) via ${p.payment_method}`);
-    line.style.margin = "8px 0";
-    card.appendChild(line);
-    const btnOk = el("button", "CONFIRM PAY", "primary");
-    btnOk.style.marginRight = "8px";
+    const card = el("section", null, "surface stack-md");
+    card.appendChild(el("h2", "Confirm purchase"));
+    card.appendChild(el("div", `${p.title} (#${p.item_id}) — ${fmtMoney(p.total_minor, p.currency)} via ${p.payment_method}`));
+    const btns = el("div", null, "action-row");
+    const btnOk = el("button", "Confirm pay", "btn-primary");
+    btnOk.type = "button";
     btnOk.addEventListener("click", async () => { await api(`/api/approve/${encodeURIComponent(p.attempt_id)}`, "POST", { approved: true }); refresh(); });
-    const btnNo = el("button", "REJECT");
+    const btnNo = el("button", "Reject");
+    btnNo.type = "button";
     btnNo.addEventListener("click", async () => { await api(`/api/approve/${encodeURIComponent(p.attempt_id)}`, "POST", { approved: false }); refresh(); });
-    card.appendChild(btnOk);
-    card.appendChild(btnNo);
+    btns.appendChild(btnOk);
+    btns.appendChild(btnNo);
+    card.appendChild(btns);
     appDiv.appendChild(card);
   }
 
   const latBody = document.getElementById("lat-body");
   latBody.replaceChildren();
-  for (const s of (lat.stages || [])) {
+  const stages = lat.stages || [];
+  if (!stages.length) {
+    const tr = el("tr", null, "empty-row");
+    const td = el("td", "No latency samples yet", "meta-text");
+    td.colSpan = 7;
+    tr.appendChild(td);
+    latBody.appendChild(tr);
+  }
+  for (const s of stages) {
     const tr = document.createElement("tr");
-    tr.appendChild(el("td", s.stage));
-    tr.appendChild(el("td", s.count));
-    tr.appendChild(el("td", Number(s.min_ms).toFixed(3)));
-    const p50td = document.createElement("td");
-    p50td.appendChild(el("strong", Number(s.p50_ms).toFixed(3)));
-    tr.appendChild(p50td);
-    tr.appendChild(el("td", Number(s.p95_ms).toFixed(3)));
-    tr.appendChild(el("td", Number(s.p99_ms).toFixed(3)));
-    tr.appendChild(el("td", Number(s.max_ms).toFixed(3)));
+    tr.appendChild(cell("Stage", fmtCode(s.stage)));
+    tr.appendChild(cell("Count", s.count));
+    tr.appendChild(cell("Min", Number(s.min_ms).toFixed(2)));
+    tr.appendChild(cell("p50", Number(s.p50_ms).toFixed(2), "row-title"));
+    tr.appendChild(cell("p95", Number(s.p95_ms).toFixed(2)));
+    tr.appendChild(cell("p99", Number(s.p99_ms).toFixed(2)));
+    tr.appendChild(cell("Max", Number(s.max_ms).toFixed(2)));
     latBody.appendChild(tr);
   }
 
   const attBody = document.getElementById("att-body");
   attBody.replaceChildren();
-  for (const a of (att.attempts || [])) {
+  const attempts = att.attempts || [];
+  if (!attempts.length) {
+    const tr = el("tr", null, "empty-row");
+    const td = el("td", "No attempts yet", "meta-text");
+    td.colSpan = 8;
+    tr.appendChild(td);
+    attBody.appendChild(tr);
+  }
+  for (const a of attempts) {
     const tr = document.createElement("tr");
-    tr.appendChild(el("td", (a.created_at || "").slice(11, 19)));
-    tr.appendChild(el("td", a.market));
-    tr.appendChild(el("td", a.item_id));
-    tr.appendChild(el("td", a.mode));
-    tr.appendChild(el("td", a.state));
-    tr.appendChild(el("td", `${fmtMoney(a.item_price_minor, a.currency)} / ${fmtMoney(a.final_total_minor, a.currency)}`));
-    tr.appendChild(el("td", a.reason || a.reasons_json || "—"));
+    tr.appendChild(cell("Time", (a.created_at || "").slice(11, 19)));
+    tr.appendChild(cell("Market", a.market));
+    tr.appendChild(cell("Item", a.item_id));
+    tr.appendChild(cell("Mode", fmtMode(a.mode)));
+    tr.appendChild(cell("State", fmtCode(a.state)));
+    tr.appendChild(cell("Price / total", `${fmtMoney(a.item_price_minor, a.currency)} / ${fmtMoney(a.final_total_minor, a.currency)}`));
+    tr.appendChild(cell("Reason", fmtCode(a.reason || a.reasons_json)));
     const actTd = document.createElement("td");
+    actTd.setAttribute("data-label", "Actions");
+    const actWrap = el("div", null, "table-actions");
     if (a.state === "unknown_reconcile" || a.state === "submitted" || a.state === "needs_user_action") {
-      const bPaid = el("button", "Paid");
-      bPaid.style.marginRight = "6px";
+      const bPaid = el("button", "Paid", "btn-compact");
+      bPaid.type = "button";
       bPaid.addEventListener("click", async () => { await api(`/api/reconcile/${encodeURIComponent(a.attempt_id)}`, "POST", { confirmed_paid: true }); refresh(); });
-      const bNot = el("button", "Not Paid");
+      const bNot = el("button", "Not paid", "btn-compact");
+      bNot.type = "button";
       bNot.addEventListener("click", async () => { await api(`/api/reconcile/${encodeURIComponent(a.attempt_id)}`, "POST", { confirmed_paid: false }); refresh(); });
-      actTd.appendChild(bPaid);
-      actTd.appendChild(bNot);
+      actWrap.appendChild(bPaid);
+      actWrap.appendChild(bNot);
     } else if (a.mode === "fast_hold" && (a.state === "held" || a.state === "released")) {
-      const bPaid = el("button", "Record Paid");
+      const bPaid = el("button", "Record paid", "btn-compact");
+      bPaid.type = "button";
       bPaid.addEventListener("click", async () => {
         const payload = { confirmed_paid: true };
         if (a.final_total_minor != null && a.final_total_minor > 0) payload.final_total_minor = a.final_total_minor;
         await api(`/api/reconcile/${encodeURIComponent(a.attempt_id)}`, "POST", payload);
         refresh();
       });
-      actTd.appendChild(bPaid);
+      actWrap.appendChild(bPaid);
+    }
+    if (actWrap.childNodes.length > 0) {
+      actTd.appendChild(actWrap);
     }
     tr.appendChild(actTd);
     attBody.appendChild(tr);
@@ -1612,6 +2064,7 @@ async function refresh() {
   if (UI_TOKEN) {
     connectEventStream();
     loadReplies();
+    loadSearches(true);
     refresh();
   }
 })();

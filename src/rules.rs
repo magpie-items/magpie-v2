@@ -80,7 +80,7 @@ pub enum ItemPriority {
     PreAlert = 1,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleDef {
     #[serde(default)]
@@ -115,6 +115,32 @@ pub struct RuleDef {
     pub estimated_shipping_minor: Option<i64>,
     #[serde(default)]
     pub highlight_words: Vec<String>,
+}
+
+impl RuleDef {
+    pub fn is_empty(&self) -> bool {
+        self.brands.is_empty()
+            && self.sizes.is_empty()
+            && self.conditions.is_empty()
+            && self.title_include_any.is_empty()
+            && self.title_exclude_all.is_empty()
+            && self.min_price_minor.is_none()
+            && self.max_price_minor.is_none()
+            && self
+                .currency
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && !self.hide_new_sellers
+            && self.min_seller_reviews.is_none()
+            && self.min_seller_rating.is_none()
+            && !self.require_seller_info
+            && self.blocked_sellers.is_empty()
+            && self.max_estimated_total_minor.is_none()
+            && self.estimated_shipping_minor.is_none()
+            && self.highlight_words.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -559,6 +585,18 @@ impl CompiledEngine {
     }
     pub fn max_consecutive_failures(&self) -> u32 {
         self.max_consecutive_failures
+    }
+
+    /// Returns the stricter of `global_max` and any per-search `max_estimated_total_minor` cap.
+    pub fn effective_max_checkout_total_minor(&self, search_id: &str, global_max: i64) -> i64 {
+        let rule = self
+            .search_rules
+            .get(search_id)
+            .unwrap_or(&self.default_rule);
+        match rule.max_estimated_total_minor {
+            Some(cap) if cap > 0 => global_max.min(cap),
+            _ => global_max,
+        }
     }
 
     /// Pay gate mirroring Magpie v1: requires explicit `enable_auto_submit` AND all 4 positive caps.

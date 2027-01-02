@@ -490,13 +490,14 @@ async fn main() -> Result<()> {
     let cdp = CdpClient::connect(&chrome.ws_url).await?;
     let mut cdp_disconnect_rx = cdp.subscribe_disconnect();
 
+    let active_markets = discovered.active_markets();
     let tab_pool = WarmTabPool::new(
         cdp.clone(),
         &registry,
         config.browser.warm_pool_size,
         config.browser.block_heavy_media,
     );
-    tab_pool.warm_all().await;
+    tab_pool.warm_markets(&active_markets).await;
 
     let executor: Arc<dyn ExecutionEngine> = if config.purchase.enable_direct_session {
         Arc::new(DirectSessionEngine::new(
@@ -519,7 +520,8 @@ async fn main() -> Result<()> {
         executor,
     );
     orch.bind_keep_chrome_open(chrome.keep_open_handle());
-    orch.set_synced_searches(search_ids.len(), chrono::Utc::now());
+    orch.bind_config_path(cli.config.clone());
+    orch.set_discovered_searches(discovered.searches.clone(), chrono::Utc::now());
 
     // Prune closed FastHold tabs immediately if the operator closes a Chrome checkout tab manually
     let orch_tab_watch = Arc::clone(&orch);

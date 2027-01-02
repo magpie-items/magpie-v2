@@ -492,6 +492,20 @@ pub fn get_market(code: &str) -> Option<&'static MarketProfile> {
     market_table().get(&key)
 }
 
+/// Returns all 27 supported Vinted market codes in deterministic display order
+/// (major markets first, followed by remaining European markets alphabetically).
+pub fn all_market_codes() -> Vec<String> {
+    const FEATURED: &[&str] = &["UK", "FR", "DE", "IT", "ES", "NL", "PL", "US", "AU"];
+    let table = market_table();
+    let mut codes: Vec<String> = table.keys().cloned().collect();
+    codes.sort_by(|a, b| {
+        let pa = FEATURED.iter().position(|f| f == &a.as_str()).unwrap_or(999);
+        let pb = FEATURED.iter().position(|f| f == &b.as_str()).unwrap_or(999);
+        pa.cmp(&pb).then_with(|| a.cmp(b))
+    });
+    codes
+}
+
 pub fn market_from_url(raw_url: &str) -> Option<&'static MarketProfile> {
     let parsed = Url::parse(raw_url.trim()).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();

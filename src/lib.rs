@@ -12,3 +12,4 @@ pub mod setup;
 pub mod setup_ui;
 pub mod store;
 pub mod ui;
+pub mod ui_theme;

@@ -22,7 +22,7 @@ use crate::config::{
     CAP_MAX_DAILY_SPEND_MINOR, CAP_MAX_ITEM_PRICE_MINOR,
 };
 use crate::feed::batch::DiscoveryClient;
-use crate::markets::{extract_listing_id, market_table, MarketRegistry};
+use crate::markets::{all_market_codes, extract_listing_id, market_table, MarketRegistry};
 use crate::setup::{
     build_guided_config, format_minor_major, mask_token, open_path_in_browser,
     parse_exclude_words, parse_major_currency_to_minor, resolve_absolute_path,
@@ -30,6 +30,7 @@ use crate::setup::{
     DEFAULT_VINOTIFY_BASE_URL,
 };
 use crate::store::Store;
+use crate::ui_theme::SHARED_UI_CSS;
 use anyhow::{bail, Context, Result};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
@@ -314,6 +315,7 @@ pub fn build_setup_router(
 
     let router = Router::new()
         .route("/", get(setup_index_html))
+        .route("/favicon.ico", get(favicon_no_content))
         .route("/setup/api/session/exchange", post(post_setup_exchange))
         .route("/setup/api/state", get(get_setup_state))
         .route("/setup/api/test-token", post(post_test_token))
@@ -384,29 +386,36 @@ pub async fn run_browser_setup(
     let launcher_slot: Arc<Mutex<Option<EphemeralLauncherGuard>>> = Arc::new(Mutex::new(None));
     let _launcher_drop_guard = ClearLauncherOnDrop(Arc::clone(&launcher_slot));
 
+    let suppress_browser = std::env::var("MAGPIE_NO_BROWSER")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let launch_code = launch_handle.mint_launch_code(60);
     let launcher_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && p.exists())
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
-    let opened = match write_ephemeral_ui_launcher(&launcher_dir, &setup_url, &launch_code) {
-        Ok(guard) => {
-            let path = guard.path().to_path_buf();
-            if let Ok(mut slot) = launcher_slot.lock() {
-                *slot = Some(guard);
-            }
-            let ok = open_path_in_browser(&path).is_ok();
-            let slot_c = Arc::clone(&launcher_slot);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                if let Ok(mut slot) = slot_c.lock() {
-                    let _ = slot.take();
+    let opened = if suppress_browser {
+        false
+    } else {
+        match write_ephemeral_ui_launcher(&launcher_dir, &setup_url, &launch_code) {
+            Ok(guard) => {
+                let path = guard.path().to_path_buf();
+                if let Ok(mut slot) = launcher_slot.lock() {
+                    *slot = Some(guard);
                 }
-            });
-            ok
+                let ok = open_path_in_browser(&path).is_ok();
+                let slot_c = Arc::clone(&launcher_slot);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    if let Ok(mut slot) = slot_c.lock() {
+                        let _ = slot.take();
+                    }
+                });
+                ok
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
     };
 
     println!("=== Magpie v2 Browser Setup ===");
@@ -450,8 +459,12 @@ pub async fn run_browser_setup(
     Ok(outcome)
 }
 
-async fn setup_index_html() -> Html<&'static str> {
-    Html(SETUP_HTML)
+async fn setup_index_html() -> Html<String> {
+    Html(SETUP_HTML_TEMPLATE.replace("/*__SHARED_UI_CSS__*/", SHARED_UI_CSS))
+}
+
+async fn favicon_no_content() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Deserialize)]
@@ -512,7 +525,7 @@ async fn post_setup_exchange(
 }
 
 fn sorted_market_options() -> Vec<Value> {
-    let featured = ["UK", "FR", "DE", "IT", "ES", "NL", "PL", "US", "AU"];
+    let featured = ["UK", "FR", "DE", "IT", "ES", "NL", "PL", "US"];
     let table = market_table();
     let mut codes: Vec<&String> = table.keys().collect();
     codes.sort_by(|a, b| {
@@ -570,12 +583,12 @@ async fn get_setup_state(State(state): State<SetupState>) -> (StatusCode, Json<V
             "doctor": doctor,
             "markets": sorted_market_options(),
             "defaults": {
-                "markets": ["UK"],
-                "max_item_price": "50.00",
-                "max_checkout_total": "65.00",
-                "max_daily_spend": "200.00",
-                "max_daily_count": 5,
-                "title_exclude_all": "fake, replica, damaged, ripped",
+                "markets": all_market_codes(),
+                "max_item_price": format_minor_major(CAP_MAX_ITEM_PRICE_MINOR),
+                "max_checkout_total": format_minor_major(CAP_MAX_CHECKOUT_TOTAL_MINOR),
+                "max_daily_spend": format_minor_major(CAP_MAX_DAILY_SPEND_MINOR),
+                "max_daily_count": CAP_MAX_DAILY_COUNT,
+                "title_exclude_all": "",
                 "debug_port": state.opts.cdp_port_override.unwrap_or(9222),
             },
             "ceilings": {
@@ -651,6 +664,7 @@ async fn post_test_token(
 
     match client.discover(&[]).await {
         Ok(disc) => {
+            let active_markets = disc.active_markets();
             let searches: Vec<Value> = disc
                 .searches
                 .iter()
@@ -659,6 +673,7 @@ async fn post_test_token(
                     json!({
                         "id": s.id,
                         "name": s.name.as_deref().unwrap_or("(unnamed)"),
+                        "markets": s.markets,
                     })
                 })
                 .collect();
@@ -667,6 +682,7 @@ async fn post_test_token(
                 Json(json!({
                     "ok": true,
                     "search_count": disc.searches.len(),
+                    "active_markets": active_markets,
                     "searches": searches,
                 })),
             )
@@ -685,13 +701,18 @@ struct SaveSetupPayload {
     bearer_token: Option<String>,
     #[serde(default)]
     use_env_token: bool,
-    markets: Vec<String>,
-    max_item_price: String,
-    max_checkout_total: String,
-    max_daily_spend: String,
-    max_daily_count: u32,
     #[serde(default)]
-    title_exclude_all: String,
+    markets: Option<Vec<String>>,
+    #[serde(default)]
+    max_item_price: Option<String>,
+    #[serde(default)]
+    max_checkout_total: Option<String>,
+    #[serde(default)]
+    max_daily_spend: Option<String>,
+    #[serde(default)]
+    max_daily_count: Option<u32>,
+    #[serde(default)]
+    title_exclude_all: Option<String>,
     #[serde(default)]
     chrome_path: Option<String>,
     #[serde(default)]
@@ -741,19 +762,25 @@ async fn post_save_setup(
         }
     };
 
-    let mut markets = Vec::new();
-    for m in &body.markets {
-        let up = m.trim().to_ascii_uppercase();
-        if !up.is_empty() && !markets.contains(&up) {
-            markets.push(up);
+    let markets = match body.markets {
+        Some(list) => {
+            let mut parsed = Vec::new();
+            for m in &list {
+                let up = m.trim().to_ascii_uppercase();
+                if !up.is_empty() && !parsed.contains(&up) {
+                    parsed.push(up);
+                }
+            }
+            if parsed.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "Select at least one Vinted market" })),
+                );
+            }
+            parsed
         }
-    }
-    if markets.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Select at least one Vinted market" })),
-        );
-    }
+        None => all_market_codes(),
+    };
     let registry = match MarketRegistry::new(&markets, &HashMap::new()) {
         Ok(r) => r,
         Err(e) => {
@@ -764,49 +791,59 @@ async fn post_save_setup(
         }
     };
 
-    let max_item_price_minor = match parse_major_currency_to_minor(
-        &body.max_item_price,
-        5_000,
-        1,
-        CAP_MAX_ITEM_PRICE_MINOR,
-    ) {
-        Ok(v) => v,
-        Err(msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": format!("Max item price: {msg}") })),
-            );
-        }
+    let max_item_price_minor = match body.max_item_price.as_deref() {
+        Some(raw) => match parse_major_currency_to_minor(
+            raw,
+            CAP_MAX_ITEM_PRICE_MINOR,
+            1,
+            CAP_MAX_ITEM_PRICE_MINOR,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("Max item price: {msg}") })),
+                );
+            }
+        },
+        None => CAP_MAX_ITEM_PRICE_MINOR,
     };
-    let max_checkout_total_minor = match parse_major_currency_to_minor(
-        &body.max_checkout_total,
-        (max_item_price_minor + 1_500).min(CAP_MAX_CHECKOUT_TOTAL_MINOR),
-        max_item_price_minor,
-        CAP_MAX_CHECKOUT_TOTAL_MINOR,
-    ) {
-        Ok(v) => v,
-        Err(msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": format!("Max checkout total: {msg}") })),
-            );
-        }
+    let max_checkout_total_minor = match body.max_checkout_total.as_deref() {
+        Some(raw) => match parse_major_currency_to_minor(
+            raw,
+            CAP_MAX_CHECKOUT_TOTAL_MINOR,
+            max_item_price_minor,
+            CAP_MAX_CHECKOUT_TOTAL_MINOR,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("Max checkout total: {msg}") })),
+                );
+            }
+        },
+        None => CAP_MAX_CHECKOUT_TOTAL_MINOR,
     };
-    let max_daily_spend_minor = match parse_major_currency_to_minor(
-        &body.max_daily_spend,
-        (max_checkout_total_minor * 4).clamp(20_000, CAP_MAX_DAILY_SPEND_MINOR),
-        max_checkout_total_minor,
-        CAP_MAX_DAILY_SPEND_MINOR,
-    ) {
-        Ok(v) => v,
-        Err(msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": format!("Max daily spend: {msg}") })),
-            );
-        }
+    let max_daily_spend_minor = match body.max_daily_spend.as_deref() {
+        Some(raw) => match parse_major_currency_to_minor(
+            raw,
+            CAP_MAX_DAILY_SPEND_MINOR,
+            max_checkout_total_minor,
+            CAP_MAX_DAILY_SPEND_MINOR,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("Max daily spend: {msg}") })),
+                );
+            }
+        },
+        None => CAP_MAX_DAILY_SPEND_MINOR,
     };
-    if body.max_daily_count == 0 || body.max_daily_count > CAP_MAX_DAILY_COUNT {
+    let max_daily_count = body.max_daily_count.unwrap_or(CAP_MAX_DAILY_COUNT);
+    if max_daily_count == 0 || max_daily_count > CAP_MAX_DAILY_COUNT {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -902,7 +939,11 @@ async fn post_save_setup(
         None => None,
     };
 
-    let title_exclude_all = parse_exclude_words(&body.title_exclude_all, &[]);
+    let title_exclude_all = body
+        .title_exclude_all
+        .as_deref()
+        .map(|s| parse_exclude_words(s, &[]))
+        .unwrap_or_default();
     let abs_config_path = resolve_absolute_path(&state.opts.config_path);
     let base_dir = abs_config_path
         .parent()
@@ -924,7 +965,7 @@ async fn post_save_setup(
         max_item_price_minor,
         max_checkout_total_minor,
         max_daily_spend_minor,
-        max_daily_count: body.max_daily_count,
+        max_daily_count,
         title_exclude_all,
         chrome_path,
         user_data_dir,
@@ -1273,201 +1314,179 @@ async fn post_finish_setup(
     )
 }
 
-const SETUP_HTML: &str = r#"<!doctype html>
+const SETUP_HTML_TEMPLATE: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Magpie v2 — Guided Setup</title>
+<title>Magpie — Setup</title>
 <style>
-  :root {
-    --bg: #0b0e14; --panel: #131823; --panel-2: #182030; --border: #253045;
-    --text: #e6edf7; --muted: #93a4be; --green: #22c55e;
-    --amber: #f59e0b; --red: #ef4444; --blue: #3b82f6;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--text); padding: 28px 18px 48px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    line-height: 1.45;
-  }
-  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .wrap { max-width: 760px; margin: 0 auto; }
-  .header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
-  .title { font-size: 22px; font-weight: 800; letter-spacing: .2px; }
-  .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
-  .badge { background: rgba(34,197,94,.14); color: var(--green); border: 1px solid rgba(34,197,94,.35); padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }
-  .card.dim { opacity: .62; }
-  .step-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-  .step-num { width: 26px; height: 26px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; color: var(--green); }
-  .step-title { font-size: 16px; font-weight: 700; }
-  .hint { color: var(--muted); font-size: 12.5px; margin: 4px 0 10px; }
-  .field { margin-bottom: 12px; }
-  .field label { display: block; font-size: 12.5px; font-weight: 600; color: #cbd5e1; margin-bottom: 5px; }
-  input[type="text"], input[type="number"], input[type="password"], select {
-    width: 100%; background: var(--panel-2); color: var(--text);
-    border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 13.5px;
-  }
-  input:focus, select:focus { outline: 2px solid rgba(59,130,246,.55); border-color: var(--blue); }
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-  button {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 9px 14px; font-size: 13.5px; font-weight: 600; cursor: pointer;
-  }
-  button:hover:not(:disabled) { border-color: #465878; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  button.primary { background: var(--green); color: #052e16; border: 0; font-weight: 800; }
-  button.primary:hover:not(:disabled) { filter: brightness(1.06); }
-  button.secondary { background: rgba(59,130,246,.16); color: #93c5fd; border-color: rgba(59,130,246,.45); }
-  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 8px; }
-  .chip {
-    display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px;
-    border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2);
-    font-size: 13px; font-weight: 600; cursor: pointer; user-select: none;
-  }
-  .chip.active { background: rgba(34,197,94,.16); border-color: var(--green); color: #bbf7d0; }
-  .chip small { color: var(--muted); font-weight: 500; }
-  .banner { border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; display: none; justify-content: space-between; align-items: center; gap: 10px; font-size: 13px; }
-  .banner.show { display: flex; }
-  .banner.err { background: rgba(239,68,68,.14); border: 1px solid var(--red); color: #fecaca; }
-  .banner.ok { background: rgba(34,197,94,.14); border: 1px solid var(--green); color: #bbf7d0; }
-  .banner.warn { background: rgba(245,158,11,.14); border: 1px solid var(--amber); color: #fde68a; }
-  .status-box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border); font-size: 12.5px; display: none; }
-  .status-box.show { display: block; }
-  .ok-text { color: var(--green); font-weight: 700; }
-  .err-text { color: var(--red); font-weight: 700; }
-  .check-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #cbd5e1; margin: 8px 0; cursor: pointer; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
-  th, td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; }
-  th { color: var(--muted); }
-  .hidden { display: none !important; }
+/*__SHARED_UI_CSS__*/
+.chrome-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--compact-h);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+}
+.saved-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  padding-bottom: var(--space-3);
+  margin-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.saved-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--ink);
+}
+.footer-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.status-list {
+  margin-top: var(--space-1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-sm);
+  font-weight: 400;
+  color: var(--muted);
+}
+@media (max-width: 640px) {
+  .saved-bar, .footer-bar { flex-direction: column; align-items: stretch; }
+}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="header">
-    <div>
-      <div class="title">Magpie v2 — Guided Setup</div>
-      <div class="subtitle">Local setup wizard on <code>127.0.0.1</code>. No network check runs unless you click a button.</div>
+<main class="page page--narrow">
+  <header class="page-header">
+    <div class="page-title-group">
+      <h1>Magpie</h1>
+      <span class="meta-text" id="page-subtitle">Setup</span>
     </div>
-    <span class="badge">Safe default: fast_hold</span>
+    <span class="status-tag" id="header-status">
+      <svg class="status-icon" id="header-icon-unsaved" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5" stroke="currentColor" stroke-width="1.75"/></svg>
+      <svg class="status-icon hidden" id="header-icon-saved" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span id="header-status-text">Not connected</span>
+    </span>
+  </header>
+
+  <div class="notice notice--danger" id="err-banner" role="alert">
+    <span id="err-text"></span>
+    <button class="btn-compact" id="btn-err-close" type="button">Dismiss</button>
+  </div>
+  <div class="notice notice--accent" id="ok-banner" role="status">
+    <span id="ok-text"></span>
   </div>
 
-  <div class="banner err" id="err-banner"><span id="err-text"></span><button id="btn-err-close" type="button">Dismiss</button></div>
-  <div class="banner ok" id="ok-banner"><span id="ok-text"></span></div>
-
-  <div class="card hidden" id="unlock-card">
-    <div class="step-head"><span class="step-num">!</span><span class="step-title">Unlock Setup Page</span></div>
-    <div class="hint">Paste the one-time setup token shown in your terminal.</div>
-    <div class="row">
-      <input id="setup-token-input" type="text" placeholder="Paste 64-character setup token from terminal" style="flex:1;min-width:240px" />
-      <button class="primary" id="btn-unlock-setup" type="button">Unlock</button>
+  <section class="surface stack-md hidden" id="unlock-card" aria-labelledby="unlock-heading">
+    <h2 id="unlock-heading">Unlock setup</h2>
+    <div class="input-row">
+      <input id="setup-token-input" type="text" placeholder="Paste setup token from terminal" autocomplete="off" spellcheck="false" aria-label="Setup token" />
+      <button class="btn-primary" id="btn-unlock-setup" type="button">Unlock</button>
     </div>
-  </div>
+  </section>
 
   <div id="wizard-body" class="hidden">
-    <div class="card">
-      <div class="step-head"><span class="step-num">1</span><span class="step-title">Vinotify Integration Token</span></div>
-      <div class="hint">Get a read-only Integration API token (<code>vni_...</code>) from your Vinotify account settings.</div>
-      <label class="check-row hidden" id="env-token-wrap">
-        <input type="checkbox" id="chk-env-token" />
-        <span id="env-token-label">Use MAGPIE_FEED_TOKEN from environment</span>
-      </label>
-      <div class="row">
-        <input id="token-input" class="mono" type="text" placeholder="vni_..." autocomplete="off" spellcheck="false" style="flex:1;min-width:240px" />
-        <button class="secondary" id="btn-test-token" type="button">Check Token</button>
-      </div>
-      <div class="hint" id="discovery-hint">Optional: sends a read-only check only when you click Check Token.</div>
-      <div class="status-box" id="token-result"></div>
-    </div>
-
-    <div class="card">
-      <div class="step-head"><span class="step-num">2</span><span class="step-title">Vinted Market &amp; Safety Spend Limits</span></div>
-      <div class="field">
-        <label>Select Vinted market(s)</label>
-        <div class="chips" id="featured-markets"></div>
-        <div class="row" style="margin-top:6px">
-          <select id="more-markets" style="max-width:260px"></select>
-          <button id="btn-add-market" type="button">Add Market</button>
-          <span class="hint" id="selected-markets-hint" style="margin:0"></span>
-        </div>
-      </div>
-
-      <div class="grid2">
+    <section class="surface" id="config-view" aria-label="Connect Vinotify">
+      <div class="stack-md">
+        <h2 style="margin:0">Connect Vinotify</h2>
+        <label class="check-control hidden" id="env-token-wrap">
+          <input type="checkbox" id="chk-env-token" />
+          <span id="env-token-label">Use MAGPIE_FEED_TOKEN</span>
+        </label>
         <div class="field">
-          <label id="lbl-max-item">Max item price (GBP)</label>
-          <input id="inp-max-item" type="text" value="50.00" />
+          <label class="field-label" for="token-input">API token</label>
+          <div class="input-row">
+            <input id="token-input" type="text" placeholder="vni_..." autocomplete="off" spellcheck="false" />
+            <button id="btn-test-token" type="button">Check token</button>
+          </div>
+          <div class="inline-feedback" id="token-result" role="status"></div>
         </div>
+        <div class="field" id="chrome-ready-row">
+          <div class="chrome-line">
+            <svg class="status-icon" style="color:var(--accent)" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span id="chrome-status">Chrome ready · All 27 markets</span>
+          </div>
+        </div>
+        <div class="field hidden" id="chrome-manual-row">
+          <label class="field-label" for="inp-chrome-path">Chrome executable path</label>
+          <input id="inp-chrome-path" type="text" placeholder="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" />
+        </div>
+        <label class="check-control hidden" id="overwrite-wrap">
+          <input type="checkbox" id="chk-overwrite" />
+          <span id="overwrite-label">Replace existing config.json</span>
+        </label>
+      </div>
+
+      <div class="footer-bar">
+        <button class="btn-primary" id="btn-save" type="button">Save and continue</button>
+        <button id="btn-exit-config" type="button">Exit</button>
+      </div>
+    </section>
+
+    <section class="surface hidden" id="ready-view" aria-label="Sign in to Vinted and start">
+      <div class="saved-bar">
+        <div class="saved-heading">
+          <svg class="status-icon" style="color:var(--accent)" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Vinotify connected</span>
+        </div>
+        <button id="btn-edit-config" type="button">Edit token</button>
+      </div>
+
+      <div class="section-block" style="margin-top:0;padding-top:0;border-top:0">
+        <h2>Vinted sign-in</h2>
         <div class="field">
-          <label id="lbl-max-checkout">Max checkout total incl. shipping &amp; fee (GBP)</label>
-          <input id="inp-max-checkout" type="text" value="65.00" />
+          <label class="field-label" for="login-market">Vinted site</label>
+          <div class="input-row">
+            <div class="select-wrap">
+              <select id="login-market" aria-label="Vinted site"></select>
+              <svg class="select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <button id="btn-login" type="button">Open Chrome</button>
+          </div>
+          <div class="inline-feedback" id="login-status" role="status"></div>
         </div>
+      </div>
+
+      <div class="section-block">
+        <h2>Checkout check</h2>
         <div class="field">
-          <label id="lbl-max-daily">Max daily spend (GBP)</label>
-          <input id="inp-max-daily" type="text" value="200.00" />
+          <label class="field-label" for="inp-doctor-url">Vinted item URL</label>
+          <div class="input-row">
+            <input id="inp-doctor-url" type="text" placeholder="vinted.co.uk/items/..." autocomplete="off" spellcheck="false" />
+            <button id="btn-doctor" type="button">Run check</button>
+          </div>
+          <div class="inline-feedback" id="doctor-result" role="status"></div>
         </div>
-        <div class="field">
-          <label id="lbl-max-count">Max daily orders</label>
-          <input id="inp-max-count" type="number" min="1" max="20" value="5" />
-        </div>
-      </div>
-      <div class="hint" id="ceilings-hint"></div>
-
-      <div class="field">
-        <label>Title words to block (comma-separated, leave blank for none)</label>
-        <input id="inp-excludes" type="text" value="fake, replica, damaged, ripped" />
       </div>
 
-      <div class="field">
-        <label>Google Chrome / Chromium</label>
-        <div class="hint" id="chrome-status" style="margin-top:0"></div>
-        <input id="inp-chrome-path" class="mono hidden" type="text" placeholder="Full path to Chrome binary (leave blank for default)" />
+      <div class="footer-bar">
+        <button class="btn-primary" id="btn-start" type="button">Start Magpie</button>
+        <button id="btn-exit" type="button">Exit</button>
       </div>
-
-      <label class="check-row hidden" id="overwrite-wrap">
-        <input type="checkbox" id="chk-overwrite" />
-        <span id="overwrite-label">config.json already exists — overwrite it</span>
-      </label>
-
-      <div class="row" style="margin-top:14px">
-        <button class="primary" id="btn-save" type="button">Save config.json</button>
-        <span class="hint" id="save-meta" style="margin:0">Saves owner-only (0600) config in safe fast_hold mode (auto_submit = false).</span>
-      </div>
-      <div class="status-box" id="save-result"></div>
-    </div>
-
-    <div class="card dim" id="step3-card">
-      <div class="step-head"><span class="step-num">3</span><span class="step-title">Sign in to Vinted &amp; Start Magpie</span></div>
-      <div class="hint">Save <code>config.json</code> above first. Then sign in to Vinted inside Magpie's dedicated Chrome profile and optionally run a live <code>doctor</code> check.</div>
-
-      <div class="row" style="margin-bottom:14px">
-        <button class="secondary" id="btn-login" type="button" disabled>Open Chrome to Sign in to Vinted</button>
-        <span class="hint" id="login-status" style="margin:0"></span>
-      </div>
-
-      <div class="field">
-        <label>Optional: run live doctor check on a Vinted item URL (presses Buy now once, NEVER presses Pay)</label>
-        <div class="row">
-          <input id="inp-doctor-url" class="mono" type="text" placeholder="https://www.vinted.co.uk/items/123456789" style="flex:1;min-width:240px" disabled />
-          <button id="btn-doctor" type="button" disabled>Run Doctor</button>
-        </div>
-        <div class="status-box" id="doctor-result"></div>
-      </div>
-
-      <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
-        <button class="primary" id="btn-start" type="button" disabled>Start Magpie &amp; Open Control UI</button>
-        <button id="btn-exit" type="button">Finish &amp; Exit</button>
-      </div>
-    </div>
+    </section>
   </div>
-</div>
+</main>
 
 <script>
 let SETUP_TOKEN = "";
 let ALL_MARKETS = [];
-let SELECTED_MARKETS = ["UK"];
+let LOGIN_MARKET = "UK";
 let CONFIG_SAVED = false;
 
 function el(tag, text, cls) {
@@ -1501,91 +1520,72 @@ function showOk(msg) {
   }
 }
 
+function setHeaderStatus(saved) {
+  const tag = document.getElementById("header-status");
+  const txt = document.getElementById("header-status-text");
+  tag.classList.toggle("status-tag--accent", saved);
+  document.getElementById("header-icon-unsaved").classList.toggle("hidden", saved);
+  document.getElementById("header-icon-saved").classList.toggle("hidden", !saved);
+  txt.textContent = saved ? "Connected" : "Not connected";
+}
+
+function showView(viewName) {
+  const isReady = viewName === "ready";
+  document.getElementById("config-view").classList.toggle("hidden", isReady);
+  document.getElementById("ready-view").classList.toggle("hidden", !isReady);
+  document.getElementById("page-subtitle").textContent = isReady ? "Ready" : "Setup";
+}
+
 async function setupApi(path, method = "GET", body = null) {
   const headers = { "X-Magpie-Setup-Token": SETUP_TOKEN };
   if (body !== null) headers["Content-Type"] = "application/json";
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: body !== null ? JSON.stringify(body) : null,
-  });
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { ok: res.ok, status: res.status, data };
+  try {
+    const res = await fetch(path, {
+      method,
+      headers,
+      body: body !== null ? JSON.stringify(body) : null,
+    });
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    return { ok: res.ok, status: res.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, data: { ok: false, error: err && err.message ? err.message : "Connection failed" } };
+  }
 }
 
-function primaryCurrency() {
-  const first = ALL_MARKETS.find((m) => m.code === SELECTED_MARKETS[0]);
-  return first ? first.currency : "GBP";
+function selectedMarketProfile() {
+  return ALL_MARKETS.find((m) => m.code === LOGIN_MARKET) || ALL_MARKETS[0] || { code: "UK", origin: "https://www.vinted.co.uk" };
 }
 
-function primaryOrigin() {
-  const first = ALL_MARKETS.find((m) => m.code === SELECTED_MARKETS[0]);
-  return first ? first.origin : "https://www.vinted.co.uk";
+function updateDoctorPlaceholder() {
+  const prof = selectedMarketProfile();
+  const host = String(prof.origin || "https://www.vinted.co.uk").replace(/^https?:\/\/(?:www\.)?/, "");
+  document.getElementById("inp-doctor-url").placeholder = `${host}/items/...`;
 }
 
-function updateCurrencyLabels() {
-  const cur = primaryCurrency();
-  document.getElementById("lbl-max-item").textContent = `Max item price (${cur})`;
-  document.getElementById("lbl-max-checkout").textContent = `Max checkout total incl. shipping & fee (${cur})`;
-  document.getElementById("lbl-max-daily").textContent = `Max daily spend per currency (${cur}, resets 00:00 UTC)`;
-  document.getElementById("selected-markets-hint").textContent = `Selected: ${SELECTED_MARKETS.join(", ")} (primary ${cur}; daily order count is global)`;
-  document.getElementById("inp-doctor-url").placeholder = `${primaryOrigin()}/items/123456789`;
+function renderLoginMarketSelect() {
+  const sel = document.getElementById("login-market");
+  sel.replaceChildren();
+  for (const m of ALL_MARKETS) {
+    const host = String(m.origin || "").replace(/^https?:\/\/(?:www\.)?/, "");
+    const opt = el("option", `${m.code} — ${host}`);
+    opt.value = m.code;
+    sel.appendChild(opt);
+  }
+  if (ALL_MARKETS.some((m) => m.code === LOGIN_MARKET)) {
+    sel.value = LOGIN_MARKET;
+  } else if (ALL_MARKETS.length > 0) {
+    LOGIN_MARKET = ALL_MARKETS[0].code;
+    sel.value = LOGIN_MARKET;
+  }
+  updateDoctorPlaceholder();
 }
 
 function markDirty() {
   if (CONFIG_SAVED) {
-    setStep3Enabled(false);
+    CONFIG_SAVED = false;
+    setHeaderStatus(false);
     showOk("");
   }
-}
-
-function renderMarkets() {
-  const chips = document.getElementById("featured-markets");
-  chips.replaceChildren();
-  const visible = ALL_MARKETS.filter((m) => m.featured || SELECTED_MARKETS.includes(m.code));
-  for (const m of visible) {
-    const active = SELECTED_MARKETS.includes(m.code);
-    const btn = el("button", "", active ? "chip active" : "chip");
-    btn.type = "button";
-    btn.appendChild(el("span", m.code));
-    btn.appendChild(el("small", m.currency));
-    btn.addEventListener("click", () => {
-      if (SELECTED_MARKETS.includes(m.code)) {
-        if (SELECTED_MARKETS.length > 1) {
-          SELECTED_MARKETS = SELECTED_MARKETS.filter((c) => c !== m.code);
-        }
-      } else {
-        SELECTED_MARKETS.push(m.code);
-      }
-      renderMarkets();
-      updateCurrencyLabels();
-      markDirty();
-    });
-    chips.appendChild(btn);
-  }
-
-  const sel = document.getElementById("more-markets");
-  sel.replaceChildren();
-  const opt0 = el("option", "Other supported markets...");
-  opt0.value = "";
-  sel.appendChild(opt0);
-  for (const m of ALL_MARKETS) {
-    if (!SELECTED_MARKETS.includes(m.code)) {
-      const opt = el("option", `${m.code} — ${m.origin} (${m.currency})`);
-      opt.value = m.code;
-      sel.appendChild(opt);
-    }
-  }
-  updateCurrencyLabels();
-}
-
-function setStep3Enabled(enabled) {
-  CONFIG_SAVED = enabled;
-  document.getElementById("step3-card").classList.toggle("dim", !enabled);
-  document.getElementById("btn-login").disabled = !enabled;
-  document.getElementById("inp-doctor-url").disabled = !enabled;
-  document.getElementById("btn-doctor").disabled = !enabled;
-  document.getElementById("btn-start").disabled = !enabled;
 }
 
 async function loadState() {
@@ -1598,39 +1598,30 @@ async function loadState() {
   document.getElementById("unlock-card").classList.add("hidden");
   document.getElementById("wizard-body").classList.remove("hidden");
   ALL_MARKETS = Array.isArray(data.markets) ? data.markets : [];
-  SELECTED_MARKETS = Array.isArray(data.defaults && data.defaults.markets)
-    ? [...data.defaults.markets]
-    : ["UK"];
-  renderMarkets();
-
-  document.getElementById("discovery-hint").textContent =
-    `Optional: sends a read-only request to ${data.discovery_url} only when you click Check Token.`;
-  document.getElementById("ceilings-hint").textContent =
-    `Hard safety ceilings: item <= ${data.ceilings.max_item_price}, checkout <= ${data.ceilings.max_checkout_total}, daily <= ${data.ceilings.max_daily_spend}, orders <= ${data.ceilings.max_daily_count}.`;
+  renderLoginMarketSelect();
 
   if (data.has_env_token) {
-    const wrap = document.getElementById("env-token-wrap");
-    wrap.classList.remove("hidden");
+    document.getElementById("env-token-wrap").classList.remove("hidden");
     document.getElementById("env-token-label").textContent =
-      `Use MAGPIE_FEED_TOKEN from environment (${data.env_token_masked || "set"})`;
+      `Use MAGPIE_FEED_TOKEN (${data.env_token_masked || "set"})`;
   }
 
-  const chromeStatus = document.getElementById("chrome-status");
-  const chromeInput = document.getElementById("inp-chrome-path");
   if (data.detected_chrome) {
-    chromeStatus.textContent = `Detected Chrome: ${data.detected_chrome}`;
-    chromeInput.classList.add("hidden");
+    document.getElementById("chrome-ready-row").classList.remove("hidden");
+    document.getElementById("chrome-manual-row").classList.add("hidden");
+    document.getElementById("chrome-status").textContent = "Chrome ready · All 27 markets";
   } else {
-    chromeStatus.textContent = "Chrome was not found in default paths. Enter a path below or leave blank to set later.";
-    chromeInput.classList.remove("hidden");
+    document.getElementById("chrome-ready-row").classList.add("hidden");
+    document.getElementById("chrome-manual-row").classList.remove("hidden");
   }
 
   if (data.config_exists && !data.saved) {
     document.getElementById("overwrite-wrap").classList.remove("hidden");
-    document.getElementById("overwrite-label").textContent =
-      `${data.config_path} already exists — check to overwrite it`;
   }
-  setStep3Enabled(Boolean(data.saved));
+
+  CONFIG_SAVED = Boolean(data.saved);
+  setHeaderStatus(CONFIG_SAVED);
+  showView(CONFIG_SAVED ? "ready" : "config");
   return true;
 }
 
@@ -1672,33 +1663,29 @@ document.getElementById("btn-unlock-setup").addEventListener("click", async () =
   try { sessionStorage.setItem("magpie_setup_token", SETUP_TOKEN); } catch {}
   const ok = await loadState();
   if (!ok) {
-    showError("Invalid setup token. Copy the token printed in your terminal.");
+    showError("Invalid setup token. Copy the token shown in your terminal.");
   }
 });
 
 document.getElementById("chk-env-token").addEventListener("change", (ev) => {
   document.getElementById("token-input").disabled = Boolean(ev.target.checked);
+  markDirty();
 });
 
-document.getElementById("btn-add-market").addEventListener("click", () => {
-  const code = document.getElementById("more-markets").value;
-  if (code && !SELECTED_MARKETS.includes(code)) {
-    SELECTED_MARKETS.push(code);
-    renderMarkets();
-    markDirty();
-  }
-});
-
-["token-input", "inp-max-item", "inp-max-checkout", "inp-max-daily", "inp-max-count", "inp-excludes", "inp-chrome-path"].forEach((id) => {
+["token-input", "inp-chrome-path"].forEach((id) => {
   document.getElementById(id).addEventListener("input", () => markDirty());
 });
-document.getElementById("chk-env-token").addEventListener("change", () => markDirty());
+
+document.getElementById("login-market").addEventListener("change", (ev) => {
+  LOGIN_MARKET = ev.target.value || "UK";
+  updateDoctorPlaceholder();
+});
 
 document.getElementById("btn-test-token").addEventListener("click", async () => {
   showError("");
   const box = document.getElementById("token-result");
-  box.replaceChildren(el("span", "Checking token..."));
-  box.classList.add("show");
+  box.className = "inline-feedback show";
+  box.replaceChildren(el("span", "Checking..."));
   const useEnv = document.getElementById("chk-env-token").checked;
   const tok = document.getElementById("token-input").value.trim();
   const { ok, data } = await setupApi("/setup/api/test-token", "POST", {
@@ -1707,17 +1694,24 @@ document.getElementById("btn-test-token").addEventListener("click", async () => 
   });
   box.replaceChildren();
   if (ok && data.ok) {
-    box.appendChild(el("div", `Connected! Found ${data.search_count} active search(es) on Vinotify.`, "ok-text"));
+    if (Array.isArray(data.active_markets) && data.active_markets.length > 0) {
+      LOGIN_MARKET = data.active_markets[0];
+      renderLoginMarketSelect();
+    }
+    box.className = "inline-feedback inline-feedback--ok show";
+    const sc = Number(data.search_count || 0);
+    box.appendChild(el("div", `Connected — ${sc} active ${sc === 1 ? "search" : "searches"}`));
     if (Array.isArray(data.searches) && data.searches.length > 0) {
-      const ul = el("div", "", "hint");
-      ul.style.marginTop = "6px";
+      const list = el("div", "", "status-list");
       for (const s of data.searches) {
-        ul.appendChild(el("div", `• #${s.id}: ${s.name}`));
+        const mkts = Array.isArray(s.markets) && s.markets.length > 0 ? ` · ${s.markets.join(", ")}` : "";
+        list.appendChild(el("div", `${s.name}${mkts}`));
       }
-      box.appendChild(ul);
+      box.appendChild(list);
     }
   } else {
-    box.appendChild(el("div", data.error || "Token check failed.", "err-text"));
+    box.className = "inline-feedback inline-feedback--err show";
+    box.appendChild(el("div", data.error || "Connection check failed."));
   }
 });
 
@@ -1726,58 +1720,48 @@ document.getElementById("btn-save").addEventListener("click", async () => {
   showOk("");
   const useEnv = document.getElementById("chk-env-token").checked;
   const tok = document.getElementById("token-input").value.trim();
-  const rawCount = document.getElementById("inp-max-count").value.trim();
-  if (!/^\d+$/.test(rawCount)) {
-    setStep3Enabled(false);
-    showError("Max daily orders must be a whole number (no decimals).");
-    return;
-  }
-  const countVal = Number(rawCount);
   const chromeVal = document.getElementById("inp-chrome-path").value.trim();
   const overwrite = document.getElementById("chk-overwrite").checked;
   const payload = {
     bearer_token: useEnv ? null : tok,
     use_env_token: useEnv,
-    markets: SELECTED_MARKETS,
-    max_item_price: document.getElementById("inp-max-item").value.trim(),
-    max_checkout_total: document.getElementById("inp-max-checkout").value.trim(),
-    max_daily_spend: document.getElementById("inp-max-daily").value.trim(),
-    max_daily_count: Number.isSafeInteger(countVal) ? countVal : 0,
-    title_exclude_all: document.getElementById("inp-excludes").value,
     chrome_path: chromeVal || null,
     overwrite,
   };
   const { ok, data } = await setupApi("/setup/api/save", "POST", payload);
-  const box = document.getElementById("save-result");
-  box.replaceChildren();
   if (ok && data.ok) {
-    box.classList.add("show");
-    box.appendChild(
-      el("div", `Saved owner-only (0600) config to ${data.config_path} (mode=${data.mode}, auto_submit=${data.auto_submit}).`, "ok-text")
-    );
     document.getElementById("overwrite-wrap").classList.add("hidden");
-    setStep3Enabled(true);
-    showOk("config.json saved. Continue to Step 3 below to sign in to Vinted or start Magpie.");
+    CONFIG_SAVED = true;
+    setHeaderStatus(true);
+    showView("ready");
   } else {
-    setStep3Enabled(false);
-    box.classList.remove("show");
+    CONFIG_SAVED = false;
+    setHeaderStatus(false);
     if (data.error === "config_exists_confirm_overwrite") {
       document.getElementById("overwrite-wrap").classList.remove("hidden");
     }
-    showError(data.message || data.error || "Could not save config.json");
+    showError(data.message || data.error || "Could not save configuration.");
   }
+});
+
+document.getElementById("btn-edit-config").addEventListener("click", () => {
+  showError("");
+  showView("config");
 });
 
 document.getElementById("btn-login").addEventListener("click", async () => {
   showError("");
   const st = document.getElementById("login-status");
-  st.textContent = "Launching Chrome...";
+  st.className = "inline-feedback show";
+  st.textContent = "Opening Chrome...";
   const { ok, data } = await setupApi("/setup/api/login", "POST", {
-    market: SELECTED_MARKETS[0] || null,
+    market: LOGIN_MARKET || "UK",
   });
   if (ok && data.ok) {
-    st.textContent = `Opened ${data.origin}. Sign in, check address & card, and make sure Vinted balance is off.`;
+    st.className = "inline-feedback inline-feedback--ok show";
+    st.textContent = `Opened ${data.origin}`;
   } else {
+    st.className = "inline-feedback";
     st.textContent = "";
     showError(data.error || "Could not open Chrome.");
   }
@@ -1787,43 +1771,50 @@ document.getElementById("btn-doctor").addEventListener("click", async () => {
   showError("");
   const url = document.getElementById("inp-doctor-url").value.trim();
   if (!url) {
-    showError("Paste a direct Vinted /items/<id> URL first.");
+    showError("Enter a Vinted /items/<id> URL.");
     return;
   }
   const box = document.getElementById("doctor-result");
-  box.replaceChildren(el("span", "Running live doctor check in Chrome (never clicks Pay)..."));
-  box.classList.add("show");
+  box.className = "inline-feedback show";
+  box.replaceChildren(el("span", "Running check..."));
   const { ok, data } = await setupApi("/setup/api/doctor", "POST", { item_url: url });
   box.replaceChildren();
   if (!ok || !data.ok) {
-    box.appendChild(el("div", data.error || "Doctor failed.", "err-text"));
+    box.className = "inline-feedback inline-feedback--err show";
+    box.appendChild(el("div", data.error || "Check failed."));
     return;
   }
+  box.className = data.hold_passed
+    ? "inline-feedback inline-feedback--ok show"
+    : "inline-feedback inline-feedback--err show";
   box.appendChild(
-    el(
-      "div",
-      `Doctor [${data.market}]: hold_passed=${data.hold_passed}, pay_passed=${data.pay_passed}`,
-      data.hold_passed ? "ok-text" : "err-text"
-    )
+    el("div", `${data.market}: hold ${data.hold_passed ? "passed" : "failed"}, pay ${data.pay_passed ? "passed" : "failed"}`)
   );
   if (Array.isArray(data.steps) && data.steps.length > 0) {
-    const tbl = el("table");
+    const wrap = el("div", "", "data-table-wrap");
+    const tbl = el("table", "", "responsive-table");
     const thead = el("thead");
     const hr = el("tr");
-    ["Status", "Scope", "Check", "Detail"].forEach((h) => hr.appendChild(el("th", h)));
+    ["Result", "Check", "Detail"].forEach((h) => hr.appendChild(el("th", h)));
     thead.appendChild(hr);
     tbl.appendChild(thead);
     const tbody = el("tbody");
     for (const s of data.steps) {
       const tr = el("tr");
-      tr.appendChild(el("td", s.ok ? "OK" : "FAIL", s.ok ? "ok-text" : "err-text"));
-      tr.appendChild(el("td", s.scope));
-      tr.appendChild(el("td", s.id, "mono"));
-      tr.appendChild(el("td", s.detail));
+      const td1 = el("td", s.ok ? "Pass" : "Fail");
+      td1.setAttribute("data-label", "Result");
+      const td2 = el("td", s.id);
+      td2.setAttribute("data-label", "Check");
+      const td3 = el("td", s.detail);
+      td3.setAttribute("data-label", "Detail");
+      tr.appendChild(td1);
+      tr.appendChild(td2);
+      tr.appendChild(td3);
       tbody.appendChild(tr);
     }
     tbl.appendChild(tbody);
-    box.appendChild(tbl);
+    wrap.appendChild(tbl);
+    box.appendChild(wrap);
   }
 });
 
@@ -1831,26 +1822,25 @@ async function finishSetup(startMagpie) {
   showError("");
   document.getElementById("btn-start").disabled = true;
   document.getElementById("btn-exit").disabled = true;
+  document.getElementById("btn-exit-config").disabled = true;
   const { ok, data } = await setupApi("/setup/api/finish", "POST", { start_magpie: startMagpie });
   if (!ok || !data.ok) {
-    document.getElementById("btn-start").disabled = !CONFIG_SAVED;
+    document.getElementById("btn-start").disabled = false;
     document.getElementById("btn-exit").disabled = false;
+    document.getElementById("btn-exit-config").disabled = false;
     showError(data.error || "Could not finish setup.");
     return;
   }
   try { sessionStorage.removeItem("magpie_setup_token"); } catch {}
-  if (startMagpie) {
-    showOk("Setup complete! Starting Magpie v2 — the unlocked Control UI will open in a moment. You can close this tab.");
-  } else {
-    showOk("Setup complete! You can close this tab. Run 'magpie-v2 --open' whenever you are ready.");
-  }
+  showOk(startMagpie ? "Starting Magpie — Control UI will open shortly." : "Setup closed.");
 }
 
 document.getElementById("btn-start").addEventListener("click", () => finishSetup(true));
 document.getElementById("btn-exit").addEventListener("click", () => finishSetup(false));
+document.getElementById("btn-exit-config").addEventListener("click", () => finishSetup(false));
 
 initAuth();
 </script>
 </body>
 </html>
-"#;
+"##;

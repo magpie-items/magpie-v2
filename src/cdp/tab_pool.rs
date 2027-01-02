@@ -145,9 +145,42 @@ impl WarmTabPool {
 
     /// Pre-warms `target_per_market` tabs concurrently across all bound markets.
     pub async fn warm_all(&self) -> usize {
+        let all: Vec<String> = self.origins.keys().cloned().collect();
+        self.warm_specific(&all).await
+    }
+
+    /// Pre-warms `target_per_market` tabs ONLY for the requested active markets (capped at 4
+    /// markets on startup so enabling all 27 Vinted markets never spawns dozens of idle tabs).
+    /// Other markets still work seamlessly on demand via `acquire()`.
+    pub async fn warm_markets(&self, markets: &[String]) -> usize {
+        const MAX_STARTUP_WARM_MARKETS: usize = 4;
+        let mut selected = Vec::new();
+        for m in markets {
+            let code = crate::markets::normalize_market_code(m);
+            if self.origins.contains_key(&code) && !selected.contains(&code) {
+                selected.push(code);
+                if selected.len() >= MAX_STARTUP_WARM_MARKETS {
+                    break;
+                }
+            }
+        }
+        if selected.is_empty() {
+            if self.origins.contains_key("UK") {
+                selected.push("UK".to_string());
+            } else if let Some(first) = self.origins.keys().next() {
+                selected.push(first.clone());
+            }
+        }
+        self.warm_specific(&selected).await
+    }
+
+    async fn warm_specific(&self, markets: &[String]) -> usize {
         self.start_lifecycle_watcher().await;
         let mut handles = Vec::new();
-        for (market, origin) in self.origins.iter() {
+        for market in markets {
+            let Some(origin) = self.origins.get(market) else {
+                continue;
+            };
             for _ in 0..self.target_per_market {
                 let pool = self.clone();
                 let m = market.clone();
@@ -170,7 +203,7 @@ impl WarmTabPool {
                 count += n;
             }
         }
-        tracing::info!(warm_tabs = count, "warm tab pool initialized");
+        tracing::info!(warm_tabs = count, warmed_markets = ?markets, "warm tab pool initialized");
         count
     }
 

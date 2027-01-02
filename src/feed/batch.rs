@@ -69,9 +69,14 @@ impl DiscoveryClient {
         search_allowlist: &[String],
         expected_account_fingerprint: Option<&str>,
     ) -> Result<DiscoveryResult, FeedError> {
+        let mut req_url = self.endpoint_url.clone();
+        let has_details = req_url.query_pairs().any(|(k, _)| k == "details");
+        if !has_details {
+            req_url.query_pairs_mut().append_pair("details", "true");
+        }
         let resp = self
             .http
-            .get(self.endpoint_url.clone())
+            .get(req_url)
             .header("Accept", "application/json")
             .bearer_auth(&self.bearer_token)
             .send()
@@ -164,7 +169,37 @@ impl DiscoveryClient {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                searches.push(DiscoverySearch { id, name });
+                let mut markets = Vec::new();
+                if let Some(arr) = entry.get("markets").and_then(|v| v.as_array()) {
+                    for m in arr {
+                        if let Some(s) = m.as_str() {
+                            let code = crate::markets::normalize_market_code(s);
+                            if crate::markets::get_market(&code).is_some()
+                                && !markets.contains(&code)
+                            {
+                                markets.push(code);
+                            }
+                        }
+                    }
+                }
+                for key in ["market", "country"] {
+                    if let Some(s) = entry.get(key).and_then(|v| v.as_str()) {
+                        let code = crate::markets::normalize_market_code(s);
+                        if crate::markets::get_market(&code).is_some()
+                            && !markets.contains(&code)
+                        {
+                            markets.push(code);
+                        }
+                    }
+                }
+                if markets.is_empty() {
+                    if let Some(u) = entry.get("url").and_then(|v| v.as_str()) {
+                        if let Some(prof) = crate::markets::market_from_url(u) {
+                            markets.push(prof.code.clone());
+                        }
+                    }
+                }
+                searches.push(DiscoverySearch { id, name, markets });
             }
         }
         searches.sort_by_key(|s| s.id);

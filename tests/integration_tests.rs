@@ -548,7 +548,7 @@ async fn control_ui_blocks_dns_rebinding_csrf_unauthenticated_api_and_xss() {
 
     // 5. Unauthenticated GET / HTML embeds ZERO secret tokens and ZERO innerHTML/inline onclick (R2-P1-06)
     let html = http.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
-    assert!(html.contains("STOP EVERYTHING"));
+    assert!(html.to_ascii_lowercase().contains("stop everything"));
     assert!(
         !html.contains(&ui_token),
         "Unauthenticated GET / HTML must NEVER embed the Control UI bearer token"
@@ -5871,5 +5871,216 @@ async fn security_sweep_p1_and_p2_regressions() {
     let _ = MAX_SSE_LINE_BYTES;
 
     setup_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 45. All 27 Vinted markets default setup, lazy active-market tab warming, per-market fail-closed
+///     doctor gating, and live per-search rules API (`GET /api/searches`, `POST /api/searches/{id}/rules`)
+///     with hot-reload + atomic 0600 persistence + MCP isolation.
+#[tokio::test]
+async fn all_markets_lazy_warming_and_per_search_rules_api() {
+    use magpie_v2::cdp::client::CdpClient;
+    use magpie_v2::cdp::executor::CdpExecutionEngine;
+    use magpie_v2::cdp::tab_pool::WarmTabPool;
+    use magpie_v2::config::{
+        AppConfig, CAP_MAX_CHECKOUT_TOTAL_MINOR, CAP_MAX_DAILY_COUNT, CAP_MAX_DAILY_SPEND_MINOR,
+        CAP_MAX_ITEM_PRICE_MINOR,
+    };
+    use magpie_v2::feed::DiscoverySearch;
+    use magpie_v2::markets::{all_market_codes, MarketRegistry};
+    use magpie_v2::rules::CompiledEngine;
+    use magpie_v2::setup_ui::{build_setup_router, SetupUiOptions};
+    use magpie_v2::ui::ui_router_with_tokens;
+
+    let dir = std::env::temp_dir().join(format!("magpie_all_mkts_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.json");
+
+    // 1. Minimal Setup save `{ bearer_token }` enables ALL 27 markets, safe hard ceilings, and empty global excludes
+    let setup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let setup_port = setup_listener.local_addr().unwrap().port();
+    let setup_base = format!("http://127.0.0.1:{setup_port}");
+    let (setup_router, setup_token, _, _) = build_setup_router(SetupUiOptions {
+        config_path: cfg_path.clone(),
+        cdp_port_override: Some(9233),
+        user_data_dir_override: None,
+        feed_base_url: "https://vinotify.me".to_string(),
+        env_token: None,
+        expected_port: Some(setup_port),
+    });
+    let setup_srv = tokio::spawn(async move {
+        let _ = axum::serve(setup_listener, setup_router).await;
+    });
+
+    let http = reqwest::Client::new();
+    let r_save = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Setup-Token", &setup_token)
+        .json(&json!({ "bearer_token": "vni_minimal_setup_token_123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_save.status(), reqwest::StatusCode::OK);
+    setup_srv.abort();
+
+    let cfg = AppConfig::load_from_path(&cfg_path).unwrap();
+    assert_eq!(cfg.purchase.markets.len(), 27);
+    assert_eq!(cfg.purchase.markets, all_market_codes());
+    assert_eq!(cfg.purchase.max_item_price_minor, CAP_MAX_ITEM_PRICE_MINOR);
+    assert_eq!(
+        cfg.purchase.max_checkout_total_minor,
+        CAP_MAX_CHECKOUT_TOTAL_MINOR
+    );
+    assert_eq!(cfg.purchase.max_daily_spend_minor, CAP_MAX_DAILY_SPEND_MINOR);
+    assert_eq!(cfg.purchase.max_daily_count, CAP_MAX_DAILY_COUNT);
+    assert!(cfg.purchase.rules.defaults.title_exclude_all.is_empty());
+
+    // 2. WarmTabPool::warm_markets warms ONLY active markets (not all 27) & acquires other markets lazily
+    let (ws_url, cdp_srv) = spawn_mock_cdp_server(0, 2_000, 299, 170).await;
+    let cdp = CdpClient::connect(&ws_url).await.unwrap();
+    let registry = MarketRegistry::new(&cfg.purchase.markets, &HashMap::new()).unwrap();
+    assert_eq!(registry.codes().len(), 27);
+    let tab_pool = WarmTabPool::new(cdp.clone(), &registry, 1, true);
+    let warmed = tab_pool
+        .warm_markets(&["UK".to_string(), "FR".to_string()])
+        .await;
+    assert_eq!(warmed, 2, "must only warm active markets, not all 27");
+    assert_eq!(tab_pool.warm_tabs_for_market("UK"), 1);
+    assert_eq!(tab_pool.warm_tabs_for_market("FR"), 1);
+    assert_eq!(tab_pool.warm_tabs_for_market("DE"), 0);
+    let de_prof = registry.profile("DE").unwrap();
+    let de_tab = tab_pool.acquire(de_prof).await.unwrap();
+    assert_eq!(de_tab.market, "DE");
+
+    // 3. All-27-market Orchestrator: fails closed with 0 doctor passes, arms once UK has proof,
+    //    and still rejects unverified FR items fail-closed per item!
+    let store = Store::open_in_memory().unwrap();
+    let compiled = CompiledEngine::compile(&cfg.purchase, &[], &registry).unwrap();
+    let executor = Arc::new(CdpExecutionEngine::new(cdp.clone(), tab_pool).with_timings(1, 200, 200));
+    let orch = Orchestrator::new(cfg.clone(), registry, compiled, store.clone(), executor);
+    orch.bind_config_path(cfg_path.clone());
+    orch.set_discovered_searches(
+        vec![
+            DiscoverySearch {
+                id: 42,
+                name: Some("Nike UK".to_string()),
+                markets: vec!["UK".to_string()],
+            },
+            DiscoverySearch {
+                id: 77,
+                name: Some("Stone Island FR".to_string()),
+                markets: vec!["FR".to_string()],
+            },
+        ],
+        Utc::now(),
+    );
+    assert!(
+        orch.arm(ExecutionMode::FastHold, Some(60), None).is_err(),
+        "must fail closed when zero markets have a doctor proof"
+    );
+    let uk = orch.registry.profile("UK").unwrap();
+    store
+        .record_doctor_pass_for_profile(
+            &cfg.doctor_profile_key(),
+            &DoctorPass {
+                market: "UK".to_string(),
+                tool_version: TOOL_VERSION.to_string(),
+                probe_fingerprint: magpie_v2::cdp::probes::probe_fingerprint().to_string(),
+                labels_hash: uk.labels_hash(),
+                hold_passed: true,
+                pay_passed: true,
+                verified_at: Utc::now().to_rfc3339(),
+            },
+        )
+        .unwrap();
+    orch.arm(ExecutionMode::FastHold, Some(60), None)
+        .expect("arming with UK verified must succeed even when all 27 markets are enabled");
+
+    // Unverified FR item MUST still be skipped with market_needs_doctor
+    let mut fr_ev = sample_event_for_search(
+        "77",
+        "880011",
+        2_000,
+        Some("https://www.vinted.fr/items/880011"),
+    );
+    fr_ev.market = "FR".to_string();
+    fr_ev.currency = "EUR".to_string();
+    fr_ev.items[0].market = "FR".to_string();
+    fr_ev.items[0].currency = "EUR".to_string();
+    let fr_reports = orch.process_feed_event(fr_ev).await;
+    assert!(fr_reports.is_empty(), "unverified FR market must never execute");
+
+    // 4. Per-search rules API: MCP blocked (403), unknown fields rejected (422), valid update
+    //    hot-reloads CompiledEngine AND persists atomically to 0600 config.json!
+    let ui_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ui_port = ui_listener.local_addr().unwrap().port();
+    let ui_base = format!("http://127.0.0.1:{ui_port}");
+    let (ui_app, ui_tok, mcp_tok) = ui_router_with_tokens(Arc::clone(&orch), Some(ui_port), None, None);
+    let ui_srv = tokio::spawn(async move {
+        let _ = axum::serve(ui_listener, ui_app).await;
+    });
+
+    let r_mcp_denied = http
+        .get(format!("{ui_base}/api/searches"))
+        .header("X-Magpie-UI-Token", &mcp_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_list = http
+        .get(format!("{ui_base}/api/searches"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_list.status(), reqwest::StatusCode::OK);
+    let list_body: serde_json::Value = r_list.json().await.unwrap();
+    assert_eq!(list_body["count"], json!(2));
+    assert_eq!(list_body["searches"][0]["name"], json!("Nike UK"));
+
+    let r_unknown_field = http
+        .post(format!("{ui_base}/api/searches/42/rules"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "evil_extra": 123 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_unknown_field.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let r_update = http
+        .post(format!("{ui_base}/api/searches/42/rules"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({
+            "max_price_minor": 1500,
+            "max_estimated_total_minor": 2000,
+            "title_exclude_all": ["replica"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_update.status(), reqwest::StatusCode::OK);
+
+    // Hot-reloaded rule immediately blocks a 20.00 GBP item on search #42 (over 15.00 cap!)
+    let over_cap = sample_event_for_search("42", "880022", 2_000, None);
+    assert!(
+        orch.process_feed_event(over_cap).await.is_empty(),
+        "hot-reloaded per-search max_price_minor must block 20.00 item immediately"
+    );
+
+    // Verify atomic 0600 persistence to disk
+    let reloaded = AppConfig::load_from_path(&cfg_path).unwrap();
+    let saved_rule = reloaded.purchase.rules.searches.get("42").unwrap();
+    assert_eq!(saved_rule.max_price_minor, Some(1500));
+    assert_eq!(saved_rule.max_estimated_total_minor, Some(2000));
+    assert_eq!(saved_rule.title_exclude_all, vec!["replica"]);
+
+    ui_srv.abort();
+    cdp_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

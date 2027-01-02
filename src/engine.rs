@@ -8,14 +8,17 @@ use crate::cdp::{
     PayDispatchGuard, PendingApproval, PromptedCheckoutSummary,
 };
 use crate::config::{
-    validate_arm_duration_seconds, AppConfig, ExecutionMode, RuntimeLimits, RuntimeLimitsPatch,
-    ThreeDsAction,
+    validate_arm_duration_seconds, write_secure_config, AppConfig, ExecutionMode, RuntimeLimits,
+    RuntimeLimitsPatch, ThreeDsAction, CAP_MAX_CHECKOUT_TOTAL_MINOR, CAP_MAX_ITEM_PRICE_MINOR,
 };
-use crate::feed::{now_us, FeedEvent, FeedItem, FeedMessage, FeedTransport};
+use crate::feed::{now_us, DiscoverySearch, FeedEvent, FeedItem, FeedMessage, FeedTransport};
 use crate::markets::{
-    doctor_pass_is_current, is_allowed_listing_url, DoctorScope, MarketRegistry, TOOL_VERSION,
+    doctor_pass_is_current, get_market, is_allowed_listing_url, market_table,
+    normalize_market_code, DoctorScope, MarketRegistry, TOOL_VERSION,
 };
-use crate::rules::{fold_text, CompiledEngine, ItemPriority, MatchInput, MatchScratch};
+use crate::rules::{
+    fold_text, CompiledEngine, ItemPriority, MatchInput, MatchScratch, RuleDef, RulesConfig,
+};
 use crate::store::{
     utc_day_key, AdmitOutcome, AttemptRecord, AttemptState, CooldownState, DailyUsage,
     FinalBudgetAction, LatencyTrace, PayClaimToken, SevenDaySummary, Store, StoreError,
@@ -25,10 +28,20 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchRuleView {
+    pub id: String,
+    pub name: String,
+    pub markets: Vec<String>,
+    pub synced: bool,
+    pub rule: RuleDef,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketDoctorStatus {
@@ -75,6 +88,7 @@ pub struct RuntimeSnapshot {
     pub hold_ttl_seconds: u64,
     pub hide_reposts_window_seconds: u64,
     pub markets: Vec<String>,
+    pub active_markets: Vec<String>,
     pub active_profile: String,
     pub available_profiles: Vec<String>,
     pub debug_port: u16,
@@ -224,7 +238,10 @@ impl Drop for HoldSlotGuard {
 pub struct Orchestrator {
     pub config: AppConfig,
     pub registry: MarketRegistry,
-    pub rules: CompiledEngine,
+    rules: RwLock<CompiledEngine>,
+    rules_config: RwLock<RulesConfig>,
+    discovered_searches: Mutex<Vec<DiscoverySearch>>,
+    config_path: Mutex<Option<PathBuf>>,
     pub store: Store,
     pub executor: Arc<dyn ExecutionEngine>,
     panic_stop: Arc<AtomicBool>,
@@ -255,10 +272,14 @@ impl Orchestrator {
         let (telemetry_tx, _) = broadcast::channel(512);
         let initial_mode = config.purchase.mode;
         let initial_limits = RuntimeLimits::from_purchase(&config.purchase);
+        let initial_rules_cfg = config.purchase.rules.clone();
         Arc::new(Self {
             config,
             registry,
-            rules,
+            rules: RwLock::new(rules),
+            rules_config: RwLock::new(initial_rules_cfg),
+            discovered_searches: Mutex::new(Vec::new()),
+            config_path: Mutex::new(None),
             store,
             executor,
             panic_stop: Arc::new(AtomicBool::new(false)),
@@ -581,6 +602,167 @@ impl Orchestrator {
             ctrl.synced_search_count = count;
             ctrl.last_discovery_at = Some(at);
         }
+    }
+
+    pub fn bind_config_path(&self, path: PathBuf) {
+        if let Ok(mut slot) = self.config_path.lock() {
+            *slot = Some(path);
+        }
+    }
+
+    pub fn set_discovered_searches(&self, searches: Vec<DiscoverySearch>, at: DateTime<Utc>) {
+        let count = searches.len();
+        if let Ok(mut slot) = self.discovered_searches.lock() {
+            *slot = searches;
+        }
+        self.set_synced_searches(count, at);
+    }
+
+    pub fn active_markets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(searches) = self.discovered_searches.lock() {
+            for s in searches.iter() {
+                for m in &s.markets {
+                    let code = normalize_market_code(m);
+                    if get_market(&code).is_some() && !out.contains(&code) {
+                        out.push(code);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns every synced Vinotify search (plus any custom `rules.searches` keys) paired
+    /// with its active per-search rule.
+    pub fn list_searches_with_rules(&self) -> Vec<SearchRuleView> {
+        let synced = self
+            .discovered_searches
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let rules_cfg = self
+            .rules_config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut seen = HashSet::with_capacity(synced.len());
+        let mut views = Vec::with_capacity(synced.len() + rules_cfg.searches.len());
+        for s in synced {
+            let sid = s.id.to_string();
+            seen.insert(sid.clone());
+            let rule = rules_cfg.searches.get(&sid).cloned().unwrap_or_default();
+            views.push(SearchRuleView {
+                id: sid.clone(),
+                name: s
+                    .name
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| format!("Search #{sid}")),
+                markets: s.markets,
+                synced: true,
+                rule,
+            });
+        }
+        let mut extra_ids: Vec<String> = rules_cfg
+            .searches
+            .keys()
+            .filter(|k| !seen.contains(*k))
+            .cloned()
+            .collect();
+        extra_ids.sort_by_key(|k| k.parse::<u64>().unwrap_or(u64::MAX));
+        for sid in extra_ids {
+            if let Some(rule) = rules_cfg.searches.get(&sid) {
+                views.push(SearchRuleView {
+                    id: sid.clone(),
+                    name: format!("Search #{sid}"),
+                    markets: Vec::new(),
+                    synced: false,
+                    rule: rule.clone(),
+                });
+            }
+        }
+        views
+    }
+
+    /// Updates per-search limits and filters live (hot-recompiling `CompiledEngine` and
+    /// atomically persisting `0600` `config.json` when bound).
+    pub fn update_search_rule(&self, search_id: &str, rule: RuleDef) -> Result<RuleDef, String> {
+        let sid = search_id.trim();
+        if sid.is_empty()
+            || sid.len() > 15
+            || sid.starts_with('0')
+            || !sid.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("Search ID must be a positive number.".to_string());
+        }
+        if let Some(max_p) = rule.max_price_minor {
+            if max_p <= 0 || max_p > CAP_MAX_ITEM_PRICE_MINOR {
+                return Err(format!(
+                    "Max item price must be between 0.01 and {:.2}.",
+                    CAP_MAX_ITEM_PRICE_MINOR as f64 / 100.0
+                ));
+            }
+        }
+        if let Some(max_tot) = rule.max_estimated_total_minor {
+            if max_tot <= 0 || max_tot > CAP_MAX_CHECKOUT_TOTAL_MINOR {
+                return Err(format!(
+                    "Max checkout total must be between 0.01 and {:.2}.",
+                    CAP_MAX_CHECKOUT_TOTAL_MINOR as f64 / 100.0
+                ));
+            }
+        }
+        if let (Some(max_p), Some(max_tot)) = (rule.max_price_minor, rule.max_estimated_total_minor)
+        {
+            if max_tot < max_p {
+                return Err("Max checkout total cannot be lower than max item price.".to_string());
+            }
+        }
+
+        let mut rules_cfg = self
+            .rules_config
+            .write()
+            .map_err(|_| "rules_config_lock_poisoned".to_string())?;
+        let mut next_cfg = rules_cfg.clone();
+        if rule.is_empty() {
+            next_cfg.searches.remove(sid);
+        } else {
+            next_cfg.searches.insert(sid.to_string(), rule.clone());
+        }
+        next_cfg.validate().map_err(|e| e.to_string())?;
+
+        let mut purchase_copy = self.config.purchase.clone();
+        purchase_copy.rules = next_cfg.clone();
+        let next_compiled = CompiledEngine::compile(
+            &purchase_copy,
+            &self.config.feed.search_allowlist,
+            &self.registry,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let bound_path = self.config_path.lock().ok().and_then(|g| g.clone());
+        if let Some(path) = bound_path {
+            let mut disk_cfg = AppConfig::load_from_path(&path)
+                .map_err(|e| format!("Failed to read config before saving search rule: {e}"))?;
+            disk_cfg.purchase.rules = next_cfg.clone();
+            write_secure_config(&path, &disk_cfg)
+                .map_err(|e| format!("Failed to persist search rule to config: {e}"))?;
+        }
+
+        {
+            let mut compiled_guard = self
+                .rules
+                .write()
+                .map_err(|_| "rules_lock_poisoned".to_string())?;
+            *compiled_guard = next_compiled;
+        }
+        *rules_cfg = next_cfg;
+        drop(rules_cfg);
+
+        self.emit(
+            "search_rule_updated",
+            serde_json::json!({ "search_id": sid, "rule": &rule }),
+        );
+        Ok(rule)
     }
 
     pub fn active_holds(&self) -> Vec<HeldCheckoutTab> {
@@ -991,8 +1173,11 @@ impl Orchestrator {
             }
         }
         let limits = self.current_limits();
-        if let Some(gate) = self.rules.pay_gate_reason_for_limits(mode, &limits) {
-            return Err(gate.to_string());
+        {
+            let rules_guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(gate) = rules_guard.pay_gate_reason_for_limits(mode, &limits) {
+                return Err(gate.to_string());
+            }
         }
         if mode == ExecutionMode::TurboAutoPay && confirm_phrase != Some("PAY") {
             return Err("turbo_auto_pay_requires_PAY_confirmation_phrase".to_string());
@@ -1000,22 +1185,78 @@ impl Orchestrator {
 
         let fp = probe_fingerprint();
         let doctor_profile = self.config.doctor_profile_key();
-        for code in self.registry.codes() {
-            let pass = self
-                .store
-                .get_doctor_pass_for_profile(&doctor_profile, code)
-                .ok()
-                .flatten();
-            self.registry
-                .mode_allowed(
-                    code,
-                    mode.requires_hold_doctor(),
-                    mode.requires_pay_doctor(),
-                    pass.as_ref(),
-                    TOOL_VERSION,
-                    fp,
-                )
-                .map_err(|r| format!("{code}:{r}"))?;
+        if mode.requires_hold_doctor() || mode.requires_pay_doctor() {
+            let all_markets_enabled = self.registry.codes().len() >= market_table().len();
+            if all_markets_enabled {
+                // With all 27 markets enabled, require at least one market to hold a current
+                // doctor proof for `mode`; per-item execution still enforces `mode_allowed`
+                // fail-closed for each item's exact market.
+                let mut any_verified = false;
+                for code in self.registry.codes() {
+                    let pass = self
+                        .store
+                        .get_doctor_pass_for_profile(&doctor_profile, code)
+                        .ok()
+                        .flatten();
+                    if self
+                        .registry
+                        .mode_allowed(
+                            code,
+                            mode.requires_hold_doctor(),
+                            mode.requires_pay_doctor(),
+                            pass.as_ref(),
+                            TOOL_VERSION,
+                            fp,
+                        )
+                        .is_ok()
+                    {
+                        any_verified = true;
+                        break;
+                    }
+                }
+                if !any_verified {
+                    let active = self.active_markets();
+                    let primary = active
+                        .first()
+                        .map(String::as_str)
+                        .or_else(|| self.registry.profile("UK").map(|p| p.code.as_str()))
+                        .or_else(|| self.registry.codes().first().map(String::as_str))
+                        .unwrap_or("UK");
+                    let pass = self
+                        .store
+                        .get_doctor_pass_for_profile(&doctor_profile, primary)
+                        .ok()
+                        .flatten();
+                    if let Err(r) = self.registry.mode_allowed(
+                        primary,
+                        mode.requires_hold_doctor(),
+                        mode.requires_pay_doctor(),
+                        pass.as_ref(),
+                        TOOL_VERSION,
+                        fp,
+                    ) {
+                        return Err(format!("{primary}:{r}"));
+                    }
+                }
+            } else {
+                for code in self.registry.codes() {
+                    let pass = self
+                        .store
+                        .get_doctor_pass_for_profile(&doctor_profile, code)
+                        .ok()
+                        .flatten();
+                    self.registry
+                        .mode_allowed(
+                            code,
+                            mode.requires_hold_doctor(),
+                            mode.requires_pay_doctor(),
+                            pass.as_ref(),
+                            TOOL_VERSION,
+                            fp,
+                        )
+                        .map_err(|r| format!("{code}:{r}"))?;
+                }
+            }
         }
 
         // Atomic final validation + state commit under control lock (eliminates P1-02 & R2-P1-02 races!)
@@ -1034,8 +1275,11 @@ impl Orchestrator {
                 return Err("control_state_changed_during_arm".to_string());
             }
             let live_limits = self.current_limits();
-            if let Some(gate) = self.rules.pay_gate_reason_for_limits(mode, &live_limits) {
-                return Err(gate.to_string());
+            {
+                let rules_guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(gate) = rules_guard.pay_gate_reason_for_limits(mode, &live_limits) {
+                    return Err(gate.to_string());
+                }
             }
             let until = Utc::now() + ChronoDuration::seconds(i64::from(secs));
             let new_epoch = self.arm_epoch.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1346,6 +1590,7 @@ impl Orchestrator {
             hold_ttl_seconds: limits.hold_ttl_seconds,
             hide_reposts_window_seconds: self.config.purchase.hide_reposts_window_seconds,
             markets: self.registry.codes().to_vec(),
+            active_markets: self.active_markets(),
             active_profile: self.config.active_profile_name(),
             available_profiles: self.config.available_profile_names(),
             debug_port: self.config.browser.debug_port,
@@ -1406,9 +1651,17 @@ impl Orchestrator {
                 }
                 true
             }
-            FeedMessage::SearchesSynced { search_ids, at } => {
+            FeedMessage::SearchesSynced {
+                search_ids,
+                searches,
+                at,
+            } => {
                 let count = search_ids.len();
-                self.set_synced_searches(count, at);
+                if let Some(list) = searches {
+                    self.set_discovered_searches(list, at);
+                } else {
+                    self.set_synced_searches(count, at);
+                }
                 self.emit(
                     "searches_synced",
                     serde_json::json!({ "count": count, "search_ids": search_ids }),
@@ -1520,13 +1773,19 @@ impl Orchestrator {
             is_pre_alert: item.is_pre_alert,
             detected_at,
         };
-        let decision = self.rules.evaluate_with_limits(
-            &match_input,
-            now,
-            scratch,
-            limits.max_item_price_minor,
-            limits.max_checkout_total_minor,
-        );
+        let (decision, eff_checkout_cap) = {
+            let rules_guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+            let d = rules_guard.evaluate_with_limits(
+                &match_input,
+                now,
+                scratch,
+                limits.max_item_price_minor,
+                limits.max_checkout_total_minor,
+            );
+            let cap = rules_guard
+                .effective_max_checkout_total_minor(&item.search_id, limits.max_checkout_total_minor);
+            (d, cap)
+        };
         let matched_at_us = now_us();
 
         // 2. Durable idempotent persistence of feed item
@@ -1766,10 +2025,8 @@ impl Orchestrator {
         let day_key = utc_day_key(now);
         let counts_as_checkout = mode != ExecutionMode::OpenInstant;
         let needs_budget = matches!(mode, ExecutionMode::PromptedPay | ExecutionMode::TurboAutoPay);
-        let reserve_amt = CompiledEngine::reservation_amount_minor_for_limits(
-            limits.max_checkout_total_minor,
-            item.price_minor,
-        );
+        let reserve_amt =
+            CompiledEngine::reservation_amount_minor_for_limits(eff_checkout_cap, item.price_minor);
 
         let attempt_id = match self.store.try_admit_and_create_attempt(
             &item_key,
@@ -1832,7 +2089,7 @@ impl Orchestrator {
             item_url: item.url.clone(),
             market: profile,
             expected_price_minor: item.price_minor,
-            max_checkout_total_minor: limits.max_checkout_total_minor,
+            max_checkout_total_minor: eff_checkout_cap,
             max_daily_spend_minor: limits.max_daily_spend_minor,
             max_daily_count: limits.max_daily_count,
             day_key,

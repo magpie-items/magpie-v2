@@ -17,7 +17,7 @@ use crate::config::{
     CAP_MAX_DAILY_COUNT, CAP_MAX_DAILY_SPEND_MINOR, CAP_MAX_ITEM_PRICE_MINOR,
 };
 use crate::feed::batch::DiscoveryClient;
-use crate::markets::{decimal_to_minor, extract_listing_id, MarketRegistry};
+use crate::markets::{all_market_codes, decimal_to_minor, extract_listing_id, MarketRegistry};
 use crate::rules::{RuleDef, RulesConfig};
 use crate::store::Store;
 use anyhow::{bail, Context, Result};
@@ -527,6 +527,7 @@ pub async fn run_interactive_setup(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let mut preferred_market = "UK".to_string();
     println!("\nGet a read-only Integration API token (vni_...) from your Vinotify account settings.");
     let bearer_token = loop {
         let candidate = if let Some(ref existing) = env_token {
@@ -561,9 +562,17 @@ pub async fn run_interactive_setup(
                         "Connected! Found {} active search(es) on your Vinotify account.",
                         disc.searches.len()
                     );
+                    if let Some(first_mkt) = disc.active_markets().first() {
+                        preferred_market = first_mkt.clone();
+                    }
                     for s in disc.searches.iter().take(5) {
+                        let mkt_suffix = if s.markets.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", s.markets.join(", "))
+                        };
                         println!(
-                            "  - search #{}: {}",
+                            "  - search #{}: {}{mkt_suffix}",
                             s.id,
                             s.name.as_deref().unwrap_or("(unnamed)")
                         );
@@ -591,84 +600,10 @@ pub async fn run_interactive_setup(
         }
     };
 
-    // 3. Markets
-    println!();
-    let markets = loop {
-        let raw = prompt_line("Vinted market(s) (comma-separated, e.g. UK, FR, DE) [UK]: ")?;
-        match parse_market_codes(&raw) {
-            Ok(codes) => break codes,
-            Err(msg) => println!("{msg}"),
-        }
-    };
+    // Enable all 27 Vinted markets automatically; per-search spending limits and filters
+    // are configured directly per search in the Control UI.
+    let markets = all_market_codes();
     let registry = MarketRegistry::new(&markets, &HashMap::new())?;
-    let primary_cur = registry
-        .profiles()
-        .first()
-        .map(|p| p.currency.as_str())
-        .unwrap_or("GBP");
-    println!(
-        "Selected market(s): {} (primary currency: {primary_cur})\n",
-        markets.join(", ")
-    );
-
-    // 4. Spend caps in human currency
-    println!("Set safety spend limits in {primary_cur} (press Enter to accept defaults):");
-    let max_item = loop {
-        let raw = prompt_line(&format!("  Max item price ({primary_cur}) [50.00]: "))?;
-        match parse_major_currency_to_minor(&raw, 5_000, 1, CAP_MAX_ITEM_PRICE_MINOR) {
-            Ok(v) => break v,
-            Err(e) => println!("  {e}"),
-        }
-    };
-    let default_checkout = (max_item.saturating_add(1_500)).min(CAP_MAX_CHECKOUT_TOTAL_MINOR);
-    let max_checkout = loop {
-        let raw = prompt_line(&format!(
-            "  Max checkout total incl. shipping & fee ({primary_cur}) [{}]: ",
-            format_minor_major(default_checkout)
-        ))?;
-        match parse_major_currency_to_minor(
-            &raw,
-            default_checkout,
-            max_item,
-            CAP_MAX_CHECKOUT_TOTAL_MINOR,
-        ) {
-            Ok(v) => break v,
-            Err(e) => println!("  {e}"),
-        }
-    };
-    let default_daily = (max_checkout.saturating_mul(4)).clamp(20_000, CAP_MAX_DAILY_SPEND_MINOR);
-    let max_daily = loop {
-        let raw = prompt_line(&format!(
-            "  Max daily spend ({primary_cur}) [{}]: ",
-            format_minor_major(default_daily)
-        ))?;
-        match parse_major_currency_to_minor(
-            &raw,
-            default_daily,
-            max_checkout,
-            CAP_MAX_DAILY_SPEND_MINOR,
-        ) {
-            Ok(v) => break v,
-            Err(e) => println!("  {e}"),
-        }
-    };
-    let max_daily_count = loop {
-        let raw = prompt_line("  Max daily orders [5]: ")?;
-        if raw.is_empty() {
-            break 5u32;
-        }
-        match raw.parse::<u32>() {
-            Ok(n) if (1..=CAP_MAX_DAILY_COUNT).contains(&n) => break n,
-            _ => println!("  Enter a whole number between 1 and {CAP_MAX_DAILY_COUNT}."),
-        }
-    };
-
-    // 5. Simple exclusion words (defaults match all Vinotify searches cleanly!)
-    let default_excludes = ["fake", "replica", "damaged", "ripped"];
-    let raw_excl = prompt_line(
-        "Title words to block (comma-separated, or 'none') [fake, replica, damaged, ripped]: ",
-    )?;
-    let title_exclude_all = parse_exclude_words(&raw_excl, &default_excludes);
 
     let abs_config_path = resolve_absolute_path(config_path);
     let base_dir = abs_config_path
@@ -685,11 +620,11 @@ pub async fn run_interactive_setup(
         feed_base_url: env_url,
         bearer_token,
         markets: markets.clone(),
-        max_item_price_minor: max_item,
-        max_checkout_total_minor: max_checkout,
-        max_daily_spend_minor: max_daily,
-        max_daily_count,
-        title_exclude_all,
+        max_item_price_minor: CAP_MAX_ITEM_PRICE_MINOR,
+        max_checkout_total_minor: CAP_MAX_CHECKOUT_TOTAL_MINOR,
+        max_daily_spend_minor: CAP_MAX_DAILY_SPEND_MINOR,
+        max_daily_count: CAP_MAX_DAILY_COUNT,
+        title_exclude_all: Vec::new(),
         chrome_path,
         user_data_dir,
         debug_port,
@@ -700,15 +635,15 @@ pub async fn run_interactive_setup(
     write_secure_config(config_path, &config)
         .with_context(|| format!("failed to write 0600 config to {}", config_path.display()))?;
     println!(
-        "\nSaved owner-only (0600) config to {} (mode=fast_hold, auto_submit=false).",
+        "\nSaved owner-only (0600) config to {} (all 27 Vinted markets enabled, safe auto-reserve mode).",
         config_path.display()
     );
+    println!("Set per-search price limits and filters in the Control UI after starting Magpie.");
 
-    // 6. Optional inline Vinted login + live doctor in one shared Chrome session
+    // Optional inline Vinted login + live checkout check in one shared Chrome session
     let primary_market = registry
-        .profiles()
-        .first()
-        .copied()
+        .profile(&preferred_market)
+        .or_else(|| registry.profiles().first().copied())
         .ok_or_else(|| anyhow::anyhow!("no markets configured"))?;
     if prompt_yes_no(
         &format!(

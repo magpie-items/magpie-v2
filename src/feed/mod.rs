@@ -62,10 +62,12 @@ pub enum FeedError {
     Transport(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoverySearch {
     pub id: u64,
     pub name: Option<String>,
+    #[serde(default)]
+    pub markets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +79,20 @@ pub struct DiscoveryResult {
 impl DiscoveryResult {
     pub fn search_ids(&self) -> Vec<u64> {
         self.searches.iter().map(|s| s.id).collect()
+    }
+
+    /// Returns distinct valid Vinted market codes referenced by discovered searches.
+    pub fn active_markets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in &self.searches {
+            for m in &s.markets {
+                let code = crate::markets::normalize_market_code(m);
+                if crate::markets::get_market(&code).is_some() && !out.contains(&code) {
+                    out.push(code);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -143,6 +159,7 @@ pub enum FeedMessage {
     },
     SearchesSynced {
         search_ids: Vec<u64>,
+        searches: Option<Vec<DiscoverySearch>>,
         at: DateTime<Utc>,
     },
     AuthFailed(String),
@@ -1131,6 +1148,7 @@ async fn sync_discovery(
             let changed = *search_ids != prev_ids || cursors.len() != prev_cursor_len;
             let _ = tx.try_send(FeedMessage::SearchesSynced {
                 search_ids: search_ids.clone(),
+                searches: Some(res.searches.clone()),
                 at: Utc::now(),
             });
             DiscoverySyncOutcome::Synced { changed }

@@ -504,6 +504,7 @@ impl SseFeedClient {
                                             }
                                             let _ = tx.try_send(FeedMessage::SearchesSynced {
                                                 search_ids: synced,
+                                                searches: None,
                                                 at: received_at,
                                             });
                                         }
