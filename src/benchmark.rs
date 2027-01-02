@@ -55,6 +55,7 @@ pub async fn spawn_mock_cdp_server(
                 };
                 let (mut sink, mut read) = ws.split();
                 // Track per-session URL + page phase ("home", "listing", "checkout", "paid")
+                let mut target_urls: HashMap<String, String> = HashMap::new();
                 let mut session_urls: HashMap<String, String> = HashMap::new();
                 let mut session_phase: HashMap<String, String> = HashMap::new();
                 let mut session_item: HashMap<String, String> = HashMap::new();
@@ -80,7 +81,13 @@ pub async fn spawn_mock_cdp_server(
                     let result = match method {
                         "Target.createTarget" => {
                             let n = tid_gen.fetch_add(1, Ordering::Relaxed);
-                            json!({ "targetId": format!("target-{n}") })
+                            let tid = format!("target-{n}");
+                            if let Some(u) = params.get("url").and_then(|v| v.as_str()) {
+                                if !u.is_empty() && u != "about:blank" {
+                                    target_urls.insert(tid.clone(), u.to_string());
+                                }
+                            }
+                            json!({ "targetId": tid })
                         }
                         "Target.attachToTarget" => {
                             let tid = params
@@ -88,8 +95,17 @@ pub async fn spawn_mock_cdp_server(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("t");
                             let s = format!("sess-{tid}");
-                            session_urls.insert(s.clone(), "https://www.vinted.co.uk/".to_string());
-                            session_phase.insert(s.clone(), "home".to_string());
+                            let initial_url = target_urls
+                                .get(tid)
+                                .cloned()
+                                .unwrap_or_else(|| "https://www.vinted.co.uk/".to_string());
+                            if let Some(iid) = crate::markets::extract_listing_id(&initial_url) {
+                                session_item.insert(s.clone(), iid);
+                                session_phase.insert(s.clone(), "listing".to_string());
+                            } else {
+                                session_phase.insert(s.clone(), "home".to_string());
+                            }
+                            session_urls.insert(s.clone(), initial_url);
                             json!({ "sessionId": s })
                         }
                         "Page.enable"

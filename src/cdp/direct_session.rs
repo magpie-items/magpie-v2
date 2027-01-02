@@ -633,6 +633,33 @@ impl ExecutionEngine for DirectSessionEngine {
             .map_err(|e| e.to_string())
     }
 
+    async fn run_doctor_check(
+        &self,
+        profile: &MarketProfile,
+        item_url: &str,
+        item_id: &str,
+        nav_timeout_ms: u64,
+    ) -> Result<crate::cdp::executor::DoctorReport, String> {
+        Ok(crate::cdp::executor::run_doctor(
+            &self.cdp,
+            profile,
+            item_url,
+            item_id,
+            nav_timeout_ms,
+        )
+        .await)
+    }
+
+    async fn open_market_tab(&self, origin: &str) -> Result<String, String> {
+        let tid = self
+            .cdp
+            .create_target(&format!("{origin}/"), false)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = self.cdp.activate_target(&tid).await;
+        Ok(tid)
+    }
+
     async fn execute(
         &self,
         req: ExecutionRequest,

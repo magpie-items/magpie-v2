@@ -202,6 +202,20 @@ pub trait ExecutionEngine: Send + Sync {
     async fn close_tab(&self, _target_id: &str) -> Result<(), String> {
         Ok(())
     }
+
+    async fn run_doctor_check(
+        &self,
+        _profile: &MarketProfile,
+        _item_url: &str,
+        _item_id: &str,
+        _nav_timeout_ms: u64,
+    ) -> Result<crate::cdp::executor::DoctorReport, String> {
+        Err("doctor_unavailable_for_executor".to_string())
+    }
+
+    async fn open_market_tab(&self, _origin: &str) -> Result<String, String> {
+        Err("open_market_unavailable_for_executor".to_string())
+    }
 }
 
 /// Pending confirmation ticket stored by the orchestrator for `PromptedPay`.

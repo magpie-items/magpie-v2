@@ -6165,7 +6165,14 @@ async fn all_markets_lazy_warming_and_per_search_rules_api() {
     let r_bulk_arm_mode = http
         .post(format!("{ui_base}/api/searches/bulk"))
         .header("X-Magpie-UI-Token", &ui_tok)
-        .json(&json!({ "paused": false, "mode": "open_instant" }))
+        .json(&json!({
+            "paused": false,
+            "mode": "open_instant",
+            "max_price_minor": 3000,
+            "max_estimated_total_minor": 4000,
+            "title_exclude_all": ["fake", "replica"],
+            "hide_new_sellers": true
+        }))
         .send()
         .await
         .unwrap();
@@ -6177,9 +6184,61 @@ async fn all_markets_lazy_warming_and_per_search_rules_api() {
         Some(ExecutionMode::OpenInstant)
     );
     assert_eq!(
-        reloaded_bulk.purchase.rules.searches["77"].mode,
-        Some(ExecutionMode::OpenInstant)
+        reloaded_bulk.purchase.rules.searches["42"].max_price_minor,
+        Some(3000)
     );
+    assert_eq!(
+        reloaded_bulk.purchase.rules.searches["77"].max_price_minor,
+        Some(3000)
+    );
+    assert!(reloaded_bulk.purchase.rules.searches["77"].hide_new_sellers);
+
+    // 7. Live GUI Checkout check (`POST /api/doctor`) and Settings persistence (`POST /api/limits`)
+    //    MCP blocked on /api/doctor (403); armed engine refuses doctor (400); disarmed engine runs doctor!
+    let r_doc_mcp = http
+        .post(format!("{ui_base}/api/doctor"))
+        .header("X-Magpie-UI-Token", &mcp_tok)
+        .json(&json!({ "item_url": "https://www.vinted.co.uk/items/123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_doc_mcp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_doc_armed = http
+        .post(format!("{ui_base}/api/doctor"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "item_url": "https://www.vinted.co.uk/items/123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_doc_armed.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    orch.disarm("test_doctor_and_settings");
+    let r_settings = http
+        .post(format!("{ui_base}/api/limits"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "max_active_holds": 10, "max_hourly_checkouts": 35, "hold_ttl_seconds": 600 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_settings.status(), reqwest::StatusCode::OK);
+    let reloaded_settings = AppConfig::load_from_path(&cfg_path).unwrap();
+    assert_eq!(reloaded_settings.purchase.max_active_holds, 10);
+    assert_eq!(reloaded_settings.purchase.max_hourly_checkouts, 35);
+    assert_eq!(reloaded_settings.purchase.hold_ttl_seconds, 600);
+
+    let r_doc_ok = http
+        .post(format!("{ui_base}/api/doctor"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "item_url": "https://www.vinted.co.uk/items/123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_doc_ok.status(), reqwest::StatusCode::OK);
+    let doc_body: serde_json::Value = r_doc_ok.json().await.unwrap();
+    assert_eq!(doc_body["market"], json!("UK"));
+    assert_eq!(doc_body["hold_passed"], json!(true));
+    assert_eq!(doc_body["pay_passed"], json!(true));
 
     ui_srv.abort();
     cdp_srv.abort();

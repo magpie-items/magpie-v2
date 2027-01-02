@@ -13,7 +13,7 @@
 use crate::config::{
     validate_ui_token, ExecutionMode, RuntimeLimits, RuntimeLimitsPatch,
 };
-use crate::engine::Orchestrator;
+use crate::engine::{BulkSearchRulesUpdate, Orchestrator};
 use crate::feed::push_orders_to_reselling_v3;
 use crate::mcp::{handle_mcp_request, McpHttpResponse, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::rules::RuleDef;
@@ -317,6 +317,8 @@ pub fn ui_router_with_launch(
         .route("/api/searches", get(get_searches))
         .route("/api/searches/bulk", post(post_searches_bulk))
         .route("/api/searches/{search_id}/rules", post(post_search_rules))
+        .route("/api/doctor", post(post_doctor))
+        .route("/api/open-vinted", post(post_open_vinted))
         .route("/api/limits", get(get_limits).post(post_limits))
         .route("/api/holds", get(get_holds))
         .route("/api/unsettled", get(get_unsettled))
@@ -506,13 +508,14 @@ async fn get_searches(State(state): State<UiState>) -> Json<Value> {
     }))
 }
 
-fn deserialize_optional_nullable_mode<'de, D>(
+fn deserialize_optional_nullable<'de, T, D>(
     deserializer: D,
-) -> Result<Option<Option<ExecutionMode>>, D::Error>
+) -> Result<Option<Option<T>>, D::Error>
 where
+    T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Ok(Some(Option::<ExecutionMode>::deserialize(deserializer)?))
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
 #[derive(Deserialize)]
@@ -522,24 +525,117 @@ struct BulkSearchRulesPayload {
     search_ids: Vec<String>,
     #[serde(default)]
     paused: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_optional_nullable_mode")]
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
     mode: Option<Option<ExecutionMode>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    max_price_minor: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    max_estimated_total_minor: Option<Option<i64>>,
+    #[serde(default)]
+    title_exclude_all: Option<Vec<String>>,
+    #[serde(default)]
+    title_include_any: Option<Vec<String>>,
+    #[serde(default)]
+    hide_new_sellers: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    min_seller_reviews: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    min_seller_rating: Option<Option<f64>>,
 }
 
 async fn post_searches_bulk(
     State(state): State<UiState>,
     Json(body): Json<BulkSearchRulesPayload>,
 ) -> (StatusCode, Json<Value>) {
-    match state
-        .orch
-        .bulk_update_search_rules(&body.search_ids, body.paused, body.mode)
-    {
+    let update = BulkSearchRulesUpdate {
+        paused: body.paused,
+        mode: body.mode,
+        max_price_minor: body.max_price_minor,
+        max_estimated_total_minor: body.max_estimated_total_minor,
+        title_exclude_all: body.title_exclude_all,
+        title_include_any: body.title_include_any,
+        hide_new_sellers: body.hide_new_sellers,
+        min_seller_reviews: body.min_seller_reviews,
+        min_seller_rating: body.min_seller_rating,
+    };
+    match state.orch.bulk_update_search_rules(&body.search_ids, update) {
         Ok(updated) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
                 "updated": updated,
             })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoctorPayload {
+    item_url: String,
+}
+
+async fn post_doctor(
+    State(state): State<UiState>,
+    Json(body): Json<DoctorPayload>,
+) -> (StatusCode, Json<Value>) {
+    match state.orch.run_live_doctor(&body.item_url).await {
+        Ok(report) => {
+            let observed_url = report
+                .facts
+                .iter()
+                .find(|(k, _)| k == "url" || k == "listing_url")
+                .map(|(_, v)| v.clone());
+            let steps: Vec<Value> = report
+                .steps
+                .iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "scope": s.scope,
+                        "ok": s.ok,
+                        "detail": s.detail,
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "market": report.market,
+                    "hold_passed": report.hold_passed,
+                    "pay_passed": report.pay_passed,
+                    "observed_url": observed_url,
+                    "steps": steps,
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenVintedPayload {
+    #[serde(default)]
+    market: Option<String>,
+}
+
+async fn post_open_vinted(
+    State(state): State<UiState>,
+    Json(body): Json<OpenVintedPayload>,
+) -> (StatusCode, Json<Value>) {
+    match state.orch.open_vinted_site(body.market.as_deref()).await {
+        Ok((market, origin)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "market": market, "origin": origin })),
         ),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -1194,6 +1290,18 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   padding-top: var(--space-2);
   border-top: 1px solid var(--border);
 }
+.doctor-table-wrap {
+  margin-top: var(--space-1);
+  color: var(--ink);
+  font-weight: 400;
+}
+.step-pass { color: var(--accent); font-weight: 600; }
+.step-fail { color: var(--danger); font-weight: 600; }
+.bulk-limits-panel {
+  padding-bottom: var(--space-2);
+  margin-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
 .empty-row td {
   color: var(--muted);
   padding: var(--space-2) 0;
@@ -1297,6 +1405,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       <div class="searches-bulk-group">
         <button class="btn-compact" id="btn-bulk-arm" type="button">Arm all</button>
         <button class="btn-compact" id="btn-bulk-disarm" type="button">Disarm all</button>
+        <button class="btn-compact" id="btn-bulk-limits-toggle" type="button">Limits for all</button>
       </div>
       <div class="searches-bulk-group">
         <div class="select-wrap select-wrap--compact">
@@ -1309,10 +1418,119 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
           </select>
           <svg class="select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
-        <button class="btn-compact" id="btn-bulk-mode" type="button">Apply to all</button>
+        <button class="btn-compact" id="btn-bulk-mode" type="button">Apply mode</button>
+      </div>
+    </div>
+    <div class="bulk-limits-panel stack-md hidden" id="bulk-limits-panel">
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="bl-max-price">Max item price</label>
+          <input id="bl-max-price" type="text" inputmode="decimal" placeholder="Leave blank to keep" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="bl-max-total">Max checkout total</label>
+          <input id="bl-max-total" type="text" inputmode="decimal" placeholder="Leave blank to keep" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="bl-exclude">Blocked title words</label>
+          <input id="bl-exclude" type="text" placeholder="Leave blank to keep" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="bl-include">Required title words</label>
+          <input id="bl-include" type="text" placeholder="Leave blank to keep" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="bl-reviews">Min seller reviews</label>
+          <input id="bl-reviews" type="text" inputmode="numeric" placeholder="Leave blank to keep" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="bl-rating">Min seller rating</label>
+          <input id="bl-rating" type="text" inputmode="decimal" placeholder="0.0 to 5.0" />
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="bl-hide-new">New sellers</label>
+          <div class="select-wrap">
+            <select id="bl-hide-new">
+              <option value="">Keep unchanged</option>
+              <option value="true">Hide new sellers</option>
+              <option value="false">Allow new sellers</option>
+            </select>
+            <svg class="select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+        </div>
+      </div>
+      <div class="action-row">
+        <button class="btn-primary" id="btn-bulk-limits-apply" type="button">Apply to all</button>
+        <button id="btn-bulk-limits-clear" type="button">Clear all limits</button>
+        <button id="btn-bulk-limits-cancel" type="button">Cancel</button>
       </div>
     </div>
     <div id="searches-list"><div class="meta-text">No synced searches yet</div></div>
+  </section>
+
+  <section class="surface" id="settings-section" aria-label="Settings and checkout check">
+    <div class="section-block" id="doctor-section" style="margin-top:0;padding-top:0;border-top:0">
+      <h2>Checkout check</h2>
+      <div class="stack-md">
+        <div class="field">
+          <label class="field-label" for="doc-market">Vinted site</label>
+          <div class="input-row">
+            <div class="select-wrap">
+              <select id="doc-market" aria-label="Vinted site"></select>
+              <svg class="select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <button id="btn-open-vinted" type="button">Open Chrome</button>
+          </div>
+          <div class="inline-feedback" id="doc-login-status" role="status"></div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="doc-url">Vinted item URL</label>
+          <div class="input-row">
+            <input id="doc-url" type="text" placeholder="vinted.co.uk/items/..." autocomplete="off" spellcheck="false" />
+            <button class="btn-primary" id="btn-run-doctor" type="button">Run check</button>
+          </div>
+          <div class="inline-feedback" id="doc-result" role="status"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="section-block">
+      <h2>Limits and pacing</h2>
+      <div class="stack-md">
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="set-max-holds">Max active holds (1–20)</label>
+            <input id="set-max-holds" type="text" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="set-hold-ttl">Hold duration in seconds (0–1800)</label>
+            <input id="set-hold-ttl" type="text" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="set-max-hourly">Hourly checkouts (1–60)</label>
+            <input id="set-max-hourly" type="text" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="set-min-spacing">Spacing between checks in seconds (0–600)</label>
+            <input id="set-min-spacing" type="text" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label class="field-label" id="lbl-set-daily-spend" for="set-daily-spend">Daily spend cap (GBP, max 2500)</label>
+            <input id="set-daily-spend" type="text" inputmode="decimal" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="set-daily-count">Daily order cap (1–20)</label>
+            <input id="set-daily-count" type="text" inputmode="numeric" />
+          </div>
+        </div>
+        <div class="action-row">
+          <button class="btn-primary" id="btn-save-settings" type="button">Save settings</button>
+          <span class="meta-text" id="settings-status"></span>
+        </div>
+      </div>
+    </div>
   </section>
 
   <section class="surface">
@@ -1353,9 +1571,17 @@ const MODE_LABELS = {
   turbo_auto_pay: "Auto pay"
 };
 const TRANSPORT_LABELS = {
-  sse: "Live stream",
+  sse: "Live",
   batch_long_poll: "Polling",
   webhook: "Webhook"
+};
+const MARKET_HOST = {
+  UK: "vinted.co.uk", FR: "vinted.fr", DE: "vinted.de", IT: "vinted.it", ES: "vinted.es",
+  NL: "vinted.nl", PL: "vinted.pl", US: "vinted.com", AU: "vinted.com.au", AT: "vinted.at",
+  BE: "vinted.be", CZ: "vinted.cz", DK: "vinted.dk", EE: "vinted.ee", FI: "vinted.fi",
+  GR: "vinted.gr", HR: "vinted.hr", HU: "vinted.hu", IE: "vinted.ie", LT: "vinted.lt",
+  LU: "vinted.lu", LV: "vinted.lv", PT: "vinted.pt", RO: "vinted.ro", SE: "vinted.se",
+  SI: "vinted.si", SK: "vinted.sk"
 };
 const MARKET_CURRENCY = {
   UK: "GBP", US: "USD", AU: "AUD", PL: "PLN", CZ: "CZK",
@@ -1411,6 +1637,10 @@ let showAllSearches = false;
 let modeSelectDirty = false;
 let autoSubmitConfigured = false;
 let masterMode = "fast_hold";
+let settingsDirty = false;
+let settingsLoaded = false;
+let docMarketsPopulated = false;
+let bulkLimitsOpen = false;
 let eventSource = null;
 const reconcileDrafts = new Map();
 
@@ -1475,7 +1705,7 @@ function connectEventStream() {
       } catch {}
       refresh();
     });
-    ["attempt_completed","panic","armed","disarmed","approval_requested","rate_limit_cooldown","hold_opened","hold_released","searches_synced","search_rule_updated","limits_updated","attempt_reconciled","persistence_error"].forEach(ev => eventSource.addEventListener(ev, () => refresh()));
+    ["attempt_completed","panic","armed","disarmed","approval_requested","rate_limit_cooldown","hold_opened","hold_released","searches_synced","search_rule_updated","limits_updated","doctor_completed","attempt_reconciled","persistence_error"].forEach(ev => eventSource.addEventListener(ev, () => refresh()));
   } catch {}
 }
 
@@ -1517,6 +1747,234 @@ document.getElementById("btn-bulk-disarm").addEventListener("click", () => apply
 document.getElementById("btn-bulk-mode").addEventListener("click", () => {
   const raw = document.getElementById("bulk-mode").value;
   applyBulkSearches({ mode: raw || null });
+});
+document.getElementById("btn-bulk-limits-toggle").addEventListener("click", () => {
+  bulkLimitsOpen = !bulkLimitsOpen;
+  document.getElementById("bulk-limits-panel").classList.toggle("hidden", !bulkLimitsOpen);
+  document.getElementById("btn-bulk-limits-toggle").textContent = bulkLimitsOpen
+    ? "Close limits"
+    : (searchFilterText ? `Limits for ${filteredSearches().length}` : "Limits for all");
+});
+document.getElementById("btn-bulk-limits-cancel").addEventListener("click", () => {
+  bulkLimitsOpen = false;
+  document.getElementById("bulk-limits-panel").classList.add("hidden");
+  renderSearches();
+});
+document.getElementById("btn-bulk-limits-apply").addEventListener("click", async () => {
+  showError("");
+  const payload = {};
+  const rawPrice = document.getElementById("bl-max-price").value.trim();
+  if (rawPrice !== "") {
+    const p = parseMajorInput(rawPrice);
+    if (!p.ok) { showError(p.error); return; }
+    payload.max_price_minor = p.value;
+  }
+  const rawTotal = document.getElementById("bl-max-total").value.trim();
+  if (rawTotal !== "") {
+    const t = parseMajorInput(rawTotal);
+    if (!t.ok) { showError(t.error); return; }
+    payload.max_estimated_total_minor = t.value;
+  }
+  const rawExcl = document.getElementById("bl-exclude").value.trim();
+  if (rawExcl !== "") payload.title_exclude_all = parseWordsInput(rawExcl);
+  const rawIncl = document.getElementById("bl-include").value.trim();
+  if (rawIncl !== "") payload.title_include_any = parseWordsInput(rawIncl);
+  const rawRev = document.getElementById("bl-reviews").value.trim();
+  if (rawRev !== "") {
+    if (!/^\d+$/.test(rawRev)) { showError("Min seller reviews must be a whole number."); return; }
+    payload.min_seller_reviews = Number(rawRev);
+  }
+  const rawRat = document.getElementById("bl-rating").value.trim().replace(",", ".");
+  if (rawRat !== "") {
+    const rVal = Number(rawRat);
+    if (!Number.isFinite(rVal) || rVal < 0 || rVal > 5) {
+      showError("Min seller rating must be between 0 and 5.");
+      return;
+    }
+    payload.min_seller_rating = rVal;
+  }
+  const hideVal = document.getElementById("bl-hide-new").value;
+  if (hideVal === "true") payload.hide_new_sellers = true;
+  else if (hideVal === "false") payload.hide_new_sellers = false;
+
+  if (Object.keys(payload).length === 0) {
+    showError("Enter at least one limit or filter to apply.");
+    return;
+  }
+  await applyBulkSearches(payload);
+  bulkLimitsOpen = false;
+  document.getElementById("bulk-limits-panel").classList.add("hidden");
+  ["bl-max-price","bl-max-total","bl-exclude","bl-include","bl-reviews","bl-rating"].forEach((id) => {
+    document.getElementById(id).value = "";
+  });
+  document.getElementById("bl-hide-new").value = "";
+  renderSearches();
+});
+document.getElementById("btn-bulk-limits-clear").addEventListener("click", async () => {
+  await applyBulkSearches({
+    max_price_minor: null,
+    max_estimated_total_minor: null,
+    title_exclude_all: [],
+    title_include_any: [],
+    hide_new_sellers: false,
+    min_seller_reviews: null,
+    min_seller_rating: null
+  });
+  bulkLimitsOpen = false;
+  document.getElementById("bulk-limits-panel").classList.add("hidden");
+  renderSearches();
+});
+
+function updateDocPlaceholder() {
+  const code = document.getElementById("doc-market").value || "UK";
+  const host = MARKET_HOST[code] || "vinted.co.uk";
+  document.getElementById("doc-url").placeholder = `${host}/items/...`;
+}
+function populateDocMarkets(markets, activeMarkets) {
+  if (docMarketsPopulated || !Array.isArray(markets) || markets.length === 0) return;
+  docMarketsPopulated = true;
+  const sel = document.getElementById("doc-market");
+  sel.replaceChildren();
+  for (const code of markets) {
+    const host = MARKET_HOST[code] || `vinted.${code.toLowerCase()}`;
+    const opt = el("option", `${code} — ${host}`);
+    opt.value = code;
+    sel.appendChild(opt);
+  }
+  const preferred = (Array.isArray(activeMarkets) && activeMarkets.length > 0 && markets.includes(activeMarkets[0]))
+    ? activeMarkets[0]
+    : (markets.includes("UK") ? "UK" : markets[0]);
+  sel.value = preferred;
+  updateDocPlaceholder();
+}
+document.getElementById("doc-market").addEventListener("change", updateDocPlaceholder);
+
+document.getElementById("btn-open-vinted").addEventListener("click", async () => {
+  showError("");
+  const market = document.getElementById("doc-market").value || "UK";
+  const st = document.getElementById("doc-login-status");
+  st.className = "inline-feedback show";
+  st.textContent = "Opening Chrome...";
+  const r = await api("/api/open-vinted", "POST", { market });
+  if (r.ok && r.data && r.data.ok) {
+    st.className = "inline-feedback inline-feedback--ok show";
+    st.textContent = `Opened ${r.data.origin}`;
+  } else {
+    st.className = "inline-feedback";
+    st.textContent = "";
+  }
+});
+
+document.getElementById("btn-run-doctor").addEventListener("click", async () => {
+  showError("");
+  const itemUrl = document.getElementById("doc-url").value.trim();
+  if (!itemUrl) {
+    showError("Enter a Vinted /items/<id> URL.");
+    return;
+  }
+  const box = document.getElementById("doc-result");
+  box.className = "inline-feedback show";
+  box.replaceChildren(el("span", "Running checkout check..."));
+  const r = await api("/api/doctor", "POST", { item_url: itemUrl });
+  box.replaceChildren();
+  if (!r.ok || !r.data || !r.data.ok) {
+    box.className = "inline-feedback inline-feedback--err show";
+    box.appendChild(el("div", (r.data && r.data.error) || "Checkout check failed."));
+    return;
+  }
+  const data = r.data;
+  box.className = "inline-feedback show";
+  box.appendChild(
+    el(
+      "div",
+      `${data.market}: hold ${data.hold_passed ? "passed" : "failed"}, pay ${data.pay_passed ? "passed" : "failed"}`,
+      data.hold_passed ? "inline-feedback--ok" : "inline-feedback--err"
+    )
+  );
+  if (data.observed_url && !data.hold_passed) {
+    box.appendChild(el("div", `Page opened: ${data.observed_url}`, "meta-text"));
+  }
+  if (Array.isArray(data.steps) && data.steps.length > 0) {
+    const wrap = el("div", "", "data-table-wrap doctor-table-wrap");
+    const tbl = el("table", "", "responsive-table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["Result", "Check", "Detail"].forEach((h) => hr.appendChild(el("th", h)));
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = el("tbody");
+    for (const s of data.steps) {
+      const tr = document.createElement("tr");
+      tr.appendChild(cell("Result", s.ok ? "Pass" : "Fail", s.ok ? "step-pass" : "step-fail"));
+      tr.appendChild(cell("Check", fmtCode(s.id)));
+      tr.appendChild(cell("Detail", s.detail));
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+    box.appendChild(wrap);
+  }
+  refresh();
+});
+
+["set-max-holds","set-hold-ttl","set-max-hourly","set-min-spacing","set-daily-spend","set-daily-count"].forEach((id) => {
+  document.getElementById(id).addEventListener("input", () => {
+    settingsDirty = true;
+    document.getElementById("settings-status").textContent = "";
+  });
+});
+
+function syncSettingsFields(limits, cur) {
+  if (!limits || (settingsLoaded && settingsDirty)) return;
+  settingsLoaded = true;
+  document.getElementById("set-max-holds").value = String(limits.max_active_holds);
+  document.getElementById("set-hold-ttl").value = String(limits.hold_ttl_seconds);
+  document.getElementById("set-max-hourly").value = String(limits.max_hourly_checkouts);
+  document.getElementById("set-min-spacing").value = String(limits.min_seconds_between_attempts);
+  document.getElementById("set-daily-spend").value = formatMinorInput(limits.max_daily_spend_minor);
+  document.getElementById("set-daily-count").value = String(limits.max_daily_count);
+  const cLabel = cur || "GBP";
+  document.getElementById("lbl-set-daily-spend").textContent = `Daily spend cap (${cLabel}, max 2500)`;
+}
+
+document.getElementById("btn-save-settings").addEventListener("click", async () => {
+  showError("");
+  const stEl = document.getElementById("settings-status");
+  stEl.textContent = "";
+  const parseIntField = (id, label) => {
+    const raw = document.getElementById(id).value.trim();
+    if (!/^\d+$/.test(raw)) return { ok: false, error: `${label} must be a whole number.` };
+    return { ok: true, value: Number(raw) };
+  };
+  const holds = parseIntField("set-max-holds", "Max active holds");
+  if (!holds.ok) { showError(holds.error); return; }
+  const ttl = parseIntField("set-hold-ttl", "Hold duration");
+  if (!ttl.ok) { showError(ttl.error); return; }
+  const hourly = parseIntField("set-max-hourly", "Hourly checkouts");
+  if (!hourly.ok) { showError(hourly.error); return; }
+  const spacing = parseIntField("set-min-spacing", "Spacing");
+  if (!spacing.ok) { showError(spacing.error); return; }
+  const dailySpend = parseMajorInput(document.getElementById("set-daily-spend").value);
+  if (!dailySpend.ok || dailySpend.value == null) {
+    showError(dailySpend.error || "Enter a daily spend cap.");
+    return;
+  }
+  const dailyCount = parseIntField("set-daily-count", "Daily order cap");
+  if (!dailyCount.ok) { showError(dailyCount.error); return; }
+
+  const r = await api("/api/limits", "POST", {
+    max_active_holds: holds.value,
+    hold_ttl_seconds: ttl.value,
+    max_hourly_checkouts: hourly.value,
+    min_seconds_between_attempts: spacing.value,
+    max_daily_spend_minor: dailySpend.value,
+    max_daily_count: dailyCount.value
+  });
+  if (r.ok) {
+    settingsDirty = false;
+    stEl.textContent = "Settings saved";
+    refresh();
+  }
 });
 document.getElementById("btn-inflight-dismiss").addEventListener("click", () => {
   document.getElementById("inflight-banner").classList.remove("show");
@@ -1725,13 +2183,21 @@ function renderSearches() {
   bulkBar.classList.toggle("hidden", syncedSearches.length === 0);
   const btnBulkArm = document.getElementById("btn-bulk-arm");
   const btnBulkDisarm = document.getElementById("btn-bulk-disarm");
+  const btnBulkLimits = document.getElementById("btn-bulk-limits-toggle");
   const btnBulkMode = document.getElementById("btn-bulk-mode");
+  const btnBulkApply = document.getElementById("btn-bulk-limits-apply");
   btnBulkArm.textContent = searchFilterText ? `Arm ${filtered.length} shown` : "Arm all";
   btnBulkDisarm.textContent = searchFilterText ? `Disarm ${filtered.length} shown` : "Disarm all";
-  btnBulkMode.textContent = searchFilterText ? `Apply to ${filtered.length}` : "Apply to all";
+  btnBulkLimits.textContent = bulkLimitsOpen
+    ? "Close limits"
+    : (searchFilterText ? `Limits for ${filtered.length}` : "Limits for all");
+  btnBulkMode.textContent = searchFilterText ? `Apply mode (${filtered.length})` : "Apply mode";
+  btnBulkApply.textContent = searchFilterText ? `Apply to ${filtered.length}` : "Apply to all";
   btnBulkArm.disabled = !hasTargets;
   btnBulkDisarm.disabled = !hasTargets;
+  btnBulkLimits.disabled = !hasTargets;
   btnBulkMode.disabled = !hasTargets;
+  btnBulkApply.disabled = !hasTargets;
   list.replaceChildren();
   if (!syncedSearches.length) {
     list.appendChild(el("div", "No synced searches yet", "meta-text"));
@@ -2085,10 +2551,27 @@ async function refresh() {
     visibleDocs = [uk];
   }
   for (const d of visibleDocs) {
-    const cls = d.pay_current ? "status-tag status-tag--accent" : (d.hold_current ? "status-tag" : "status-tag status-tag--danger");
+    const cls = d.pay_current
+      ? "status-tag status-tag--accent btn-compact"
+      : (d.hold_current ? "status-tag btn-compact" : "status-tag status-tag--danger btn-compact");
     const label = d.pay_current ? `${d.market} · Pay ready` : (d.hold_current ? `${d.market} · Hold ready` : `${d.market} · Check needed`);
-    docNode.appendChild(el("span", label, cls));
+    const tagBtn = el("button", label, cls);
+    tagBtn.type = "button";
+    tagBtn.addEventListener("click", () => {
+      const sel = document.getElementById("doc-market");
+      if (sel) {
+        sel.value = d.market;
+        updateDocPlaceholder();
+      }
+      document.getElementById("doctor-section").scrollIntoView({ behavior: "smooth", block: "start" });
+      document.getElementById("doc-url").focus();
+    });
+    docNode.appendChild(tagBtn);
   }
+
+  populateDocMarkets(marketsList, st.active_markets || []);
+  const spendCur = (st.daily_usage && st.daily_usage.currency) || (sd && sd.currency) || "GBP";
+  syncSettingsFields(st.limits, spendCur);
 
   const armedNode = document.getElementById("st-armed");
   armedNode.replaceChildren();
@@ -2098,11 +2581,10 @@ async function refresh() {
 
   document.getElementById("st-transport").textContent = st.feed_blocked
     ? `Blocked (${st.auth_error || "401"})`
-    : `${fmtTransport(st.transport)} (${st.synced_search_count || 0})`;
+    : `${fmtTransport(st.transport)} · ${st.synced_search_count || 0}`;
   document.getElementById("st-tabs").textContent = `${st.warm_tab_count} warm`;
   const holds = st.active_holds || [];
   document.getElementById("st-holds").textContent = `${holds.length} / ${st.max_active_holds || 6}`;
-  const spendCur = (st.daily_usage && st.daily_usage.currency) || (sd && sd.currency) || "";
   document.getElementById("st-spend").textContent = fmtMoney(st.daily_usage.total_spend_minor, spendCur);
   document.getElementById("st-hourly").textContent = `${st.hourly_checkouts} / ${st.max_hourly_checkouts}`;
   document.getElementById("st-cool").textContent = st.cooldown.active ? `${st.cooldown.remaining_seconds}s` : "Clear";

@@ -2,6 +2,7 @@
 //! Execution Engine -> SQLite Latency Telemetry + Instant `AtomicBool` Panic Kill-Switch
 //! + Monotonic `arm_epoch` Anti-Race Guard.
 
+use crate::cdp::executor::DoctorReport;
 use crate::cdp::probes::probe_fingerprint;
 use crate::cdp::{
     ExecutionEngine, ExecutionGuard, ExecutionOutcome, ExecutionReport, ExecutionRequest,
@@ -13,7 +14,7 @@ use crate::config::{
 };
 use crate::feed::{now_us, DiscoverySearch, FeedEvent, FeedItem, FeedMessage, FeedTransport};
 use crate::markets::{
-    doctor_pass_is_current, get_market, is_allowed_listing_url, market_table,
+    doctor_pass_is_current, extract_listing_id, get_market, is_allowed_listing_url, market_table,
     normalize_market_code, DoctorScope, MarketRegistry, TOOL_VERSION,
 };
 use crate::rules::{
@@ -33,6 +34,33 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Default)]
+pub struct BulkSearchRulesUpdate {
+    pub paused: Option<bool>,
+    pub mode: Option<Option<ExecutionMode>>,
+    pub max_price_minor: Option<Option<i64>>,
+    pub max_estimated_total_minor: Option<Option<i64>>,
+    pub title_exclude_all: Option<Vec<String>>,
+    pub title_include_any: Option<Vec<String>>,
+    pub hide_new_sellers: Option<bool>,
+    pub min_seller_reviews: Option<Option<u32>>,
+    pub min_seller_rating: Option<Option<f64>>,
+}
+
+impl BulkSearchRulesUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.paused.is_none()
+            && self.mode.is_none()
+            && self.max_price_minor.is_none()
+            && self.max_estimated_total_minor.is_none()
+            && self.title_exclude_all.is_none()
+            && self.title_include_any.is_none()
+            && self.hide_new_sellers.is_none()
+            && self.min_seller_reviews.is_none()
+            && self.min_seller_rating.is_none()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchRuleView {
@@ -471,6 +499,25 @@ impl Orchestrator {
                 Ok(_) => {}
             }
         }
+        if !cap_at_initial {
+            let bound_path = self.config_path.lock().ok().and_then(|g| g.clone());
+            if let Some(path) = bound_path {
+                let mut disk_cfg = AppConfig::load_from_path(&path)
+                    .map_err(|e| format!("Failed to read config before saving settings: {e}"))?;
+                disk_cfg.purchase.max_item_price_minor = next.max_item_price_minor;
+                disk_cfg.purchase.max_checkout_total_minor = next.max_checkout_total_minor;
+                disk_cfg.purchase.max_daily_spend_minor = next.max_daily_spend_minor;
+                disk_cfg.purchase.max_daily_count = next.max_daily_count;
+                disk_cfg.purchase.max_hourly_checkouts = next.max_hourly_checkouts;
+                disk_cfg.purchase.min_seconds_between_attempts = next.min_seconds_between_attempts;
+                disk_cfg.purchase.max_consecutive_failures = next.max_consecutive_failures;
+                disk_cfg.purchase.max_active_holds = next.max_active_holds;
+                disk_cfg.purchase.hold_ttl_seconds = next.hold_ttl_seconds;
+                write_secure_config(&path, &disk_cfg)
+                    .map_err(|e| format!("Failed to persist settings to config: {e}"))?;
+            }
+        }
+
         *guard = next.clone();
         let new_rev = self.limits_rev.fetch_add(1, Ordering::AcqRel) + 1;
 
@@ -769,21 +816,36 @@ impl Orchestrator {
         Ok(rule)
     }
 
-    /// Atomically updates `paused` and/or `mode` across multiple searches in a single
-    /// rule compilation and a single `0600` config persistence write.
+    /// Atomically updates `paused`, `mode`, and/or per-search limits/filters across multiple
+    /// searches in a single rule compilation and a single `0600` config persistence write.
     pub fn bulk_update_search_rules(
         &self,
         search_ids: &[String],
-        paused: Option<bool>,
-        mode_update: Option<Option<ExecutionMode>>,
+        update: BulkSearchRulesUpdate,
     ) -> Result<usize, String> {
-        if paused.is_none() && mode_update.is_none() {
-            return Err("Provide paused and/or mode to update.".to_string());
+        if update.is_empty() {
+            return Err("Provide at least one field to update.".to_string());
         }
-        if matches!(mode_update, Some(Some(ExecutionMode::TurboAutoPay)))
+        if matches!(update.mode, Some(Some(ExecutionMode::TurboAutoPay)))
             && !self.config.purchase.enable_auto_submit
         {
             return Err("Auto pay requires enable_auto_submit to be enabled in config.".to_string());
+        }
+        if let Some(Some(max_p)) = update.max_price_minor {
+            if max_p <= 0 || max_p > CAP_MAX_ITEM_PRICE_MINOR {
+                return Err(format!(
+                    "Max item price must be between 0.01 and {:.2}.",
+                    CAP_MAX_ITEM_PRICE_MINOR as f64 / 100.0
+                ));
+            }
+        }
+        if let Some(Some(max_tot)) = update.max_estimated_total_minor {
+            if max_tot <= 0 || max_tot > CAP_MAX_CHECKOUT_TOTAL_MINOR {
+                return Err(format!(
+                    "Max checkout total must be between 0.01 and {:.2}.",
+                    CAP_MAX_CHECKOUT_TOTAL_MINOR as f64 / 100.0
+                ));
+            }
         }
 
         let target_ids: Vec<String> = if search_ids.is_empty() {
@@ -825,11 +887,41 @@ impl Orchestrator {
 
         for sid in &target_ids {
             let mut rule = next_cfg.searches.get(sid).cloned().unwrap_or_default();
-            if let Some(p) = paused {
+            if let Some(p) = update.paused {
                 rule.paused = p;
             }
-            if let Some(m) = mode_update {
+            if let Some(m) = update.mode {
                 rule.mode = m;
+            }
+            if let Some(mp) = update.max_price_minor {
+                rule.max_price_minor = mp;
+            }
+            if let Some(mt) = update.max_estimated_total_minor {
+                rule.max_estimated_total_minor = mt;
+            }
+            if let Some(ref excl) = update.title_exclude_all {
+                rule.title_exclude_all = excl.clone();
+            }
+            if let Some(ref incl) = update.title_include_any {
+                rule.title_include_any = incl.clone();
+            }
+            if let Some(hide) = update.hide_new_sellers {
+                rule.hide_new_sellers = hide;
+            }
+            if let Some(rev) = update.min_seller_reviews {
+                rule.min_seller_reviews = rev;
+            }
+            if let Some(rat) = update.min_seller_rating {
+                rule.min_seller_rating = rat;
+            }
+            if let (Some(max_p), Some(max_tot)) =
+                (rule.max_price_minor, rule.max_estimated_total_minor)
+            {
+                if max_tot < max_p {
+                    return Err(format!(
+                        "Max checkout total cannot be lower than max item price on search #{sid}."
+                    ));
+                }
             }
             if rule.is_empty() {
                 next_cfg.searches.remove(sid);
@@ -873,6 +965,81 @@ impl Orchestrator {
             serde_json::json!({ "bulk": true, "updated": updated }),
         );
         Ok(updated)
+    }
+
+    /// Opens a Vinted market origin in the running visible Chrome window for sign-in.
+    pub async fn open_vinted_site(&self, market: Option<&str>) -> Result<(String, String), String> {
+        let profile = match market.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(code) => self
+                .registry
+                .profile(code)
+                .ok_or_else(|| format!("Unknown Vinted market '{code}'."))?,
+            None => self
+                .registry
+                .profile("UK")
+                .or_else(|| self.registry.profiles().first().copied())
+                .ok_or_else(|| "No markets configured.".to_string())?,
+        };
+        self.executor.open_market_tab(&profile.origin).await?;
+        Ok((profile.code.clone(), profile.origin.clone()))
+    }
+
+    /// Runs a live forced-practice checkout check (`doctor`, never clicks Pay) over the running
+    /// Chrome CDP session and saves the verified proof to SQLite.
+    pub async fn run_live_doctor(&self, item_url: &str) -> Result<DoctorReport, String> {
+        let now = Utc::now();
+        {
+            let ctrl = self
+                .control
+                .lock()
+                .map_err(|_| "control_lock_poisoned".to_string())?;
+            let still_armed = ctrl.armed
+                && ctrl.armed_until.map(|u| u > now).unwrap_or(false)
+                && !self.is_panicked();
+            if still_armed {
+                return Err("Disarm Magpie before running a checkout check.".to_string());
+            }
+        }
+        match self.store.count_unsettled_payments() {
+            Ok(0) => {}
+            Ok(n) => {
+                return Err(format!(
+                    "Reconcile {n} unsettled payment(s) before running a checkout check."
+                ));
+            }
+            Err(e) => return Err(format!("Could not verify unsettled payments: {e}")),
+        }
+
+        let trimmed = item_url.trim();
+        let profile = self
+            .registry
+            .profile_for_url(trimmed)
+            .ok_or_else(|| "Paste a valid Vinted listing URL (for example https://www.vinted.co.uk/items/123456).".to_string())?
+            .clone();
+        let item_id = extract_listing_id(trimmed)
+            .ok_or_else(|| "Paste a direct Vinted listing link ending in /items/<id>.".to_string())?;
+
+        let report = self
+            .executor
+            .run_doctor_check(&profile, trimmed, &item_id, self.config.browser.nav_timeout_ms)
+            .await?;
+
+        if let Some(pass) = &report.pass {
+            let key = self.config.doctor_profile_key();
+            self.store
+                .record_doctor_pass_for_profile(&key, pass)
+                .map_err(|e| format!("Failed to save checkout check proof: {e}"))?;
+        }
+
+        self.emit(
+            "doctor_completed",
+            serde_json::json!({
+                "market": &report.market,
+                "hold_passed": report.hold_passed,
+                "pay_passed": report.pay_passed,
+            }),
+        );
+        Ok(report)
     }
 
     pub fn active_holds(&self) -> Vec<HeldCheckoutTab> {
