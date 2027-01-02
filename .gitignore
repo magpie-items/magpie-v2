@@ -1,4 +1,6 @@
 /target/
+/dist/
+magpie-desktop.log
 config.json
 config.json.tmp
 config.local.json

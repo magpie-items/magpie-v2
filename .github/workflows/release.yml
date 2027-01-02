@@ -119,11 +119,15 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
         run: |
           set -euo pipefail
           cargo build --release --locked --target "${TARGET}"
+          if [[ "${ASSET_SUFFIX}" == macos-* || "${ASSET_SUFFIX}" == windows-* ]]; then
+            cargo build --release --locked --features desktop --bin magpie-desktop --target "${TARGET}"
+          fi
 
-      - name: Package tar.gz archive
+      - name: Package tar.gz archive and macOS DMG
         if: matrix.archive == 'tar.gz'
         shell: bash
         env:
@@ -159,15 +163,24 @@ jobs:
           STAGE_DIR="dist/${ARCHIVE_BASENAME}"
 
           rm -rf dist
-          mkdir -p "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}" dist/upload
           cp "${BIN_PATH}" "${STAGE_DIR}/${BINARY_NAME}"
           chmod +x "${STAGE_DIR}/${BINARY_NAME}"
           cp config.example.json README.md LICENSE SECURITY.md "${STAGE_DIR}/"
 
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE_NAME}" "${ARCHIVE_BASENAME}"
-          ls -lh "dist/${ARCHIVE_NAME}"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/upload/${ARCHIVE_NAME}" "${ARCHIVE_BASENAME}"
+          ls -lh "dist/upload/${ARCHIVE_NAME}"
 
-      - name: Package zip archive
+          if [[ "${ASSET_SUFFIX}" == macos-* ]]; then
+            DESKTOP_BIN="target/${TARGET}/release/magpie-desktop"
+            test -x "${DESKTOP_BIN}"
+            file "${DESKTOP_BIN}"
+            bash scripts/package-macos-dmg.sh "${DESKTOP_BIN}" "${TAG}" "${ASSET_SUFFIX}" dist/dmg-out
+            cp "dist/dmg-out/Magpie-${TAG}-${ASSET_SUFFIX}.dmg" "dist/upload/"
+            ls -lh "dist/upload/Magpie-${TAG}-${ASSET_SUFFIX}.dmg"
+          fi
+
+      - name: Package Windows CLI and Desktop zip archives
         if: matrix.archive == 'zip'
         shell: pwsh
         env:
@@ -186,6 +199,11 @@ jobs:
             throw "Binary version check failed"
           }
 
+          $desktopBinPath = "target/$($env:TARGET)/release/magpie-desktop.exe"
+          if (-not (Test-Path $desktopBinPath)) {
+            throw "Expected desktop binary not found at $desktopBinPath"
+          }
+
           $archiveBasename = "magpie-v2-$($env:TAG)-$($env:ASSET_SUFFIX)"
           $archiveName = "$archiveBasename.zip"
           $stageDir = Join-Path "dist" $archiveBasename
@@ -194,19 +212,30 @@ jobs:
             Remove-Item -Recurse -Force "dist"
           }
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/upload" | Out-Null
           Copy-Item $binPath (Join-Path $stageDir $env:BINARY_NAME)
           foreach ($file in @("config.example.json", "README.md", "LICENSE", "SECURITY.md")) {
             Copy-Item $file (Join-Path $stageDir $file)
           }
+          Compress-Archive -Path $stageDir -DestinationPath "dist/upload/$archiveName" -Force
+          Get-Item "dist/upload/$archiveName" | Format-List Name, Length
 
-          Compress-Archive -Path $stageDir -DestinationPath "dist/$archiveName" -Force
-          Get-Item "dist/$archiveName" | Format-List Name, Length
+          $desktopBasename = "Magpie-$($env:TAG)-$($env:ASSET_SUFFIX)"
+          $desktopZip = "$desktopBasename.zip"
+          $desktopStage = Join-Path "dist" $desktopBasename
+          New-Item -ItemType Directory -Force -Path $desktopStage | Out-Null
+          Copy-Item $desktopBinPath (Join-Path $desktopStage "Magpie.exe")
+          foreach ($file in @("README.md", "LICENSE", "SECURITY.md")) {
+            Copy-Item $file (Join-Path $desktopStage $file)
+          }
+          Compress-Archive -Path $desktopStage -DestinationPath "dist/upload/$desktopZip" -Force
+          Get-Item "dist/upload/$desktopZip" | Format-List Name, Length
 
-      - name: Upload release archive
+      - name: Upload release archives
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.asset_suffix }}
-          path: dist/magpie-v2-${{ steps.tag.outputs.tag }}-${{ matrix.asset_suffix }}.${{ matrix.archive }}
+          path: dist/upload/*
           if-no-files-found: error
           retention-days: 7
 
@@ -235,9 +264,9 @@ jobs:
           cd release-assets
           export LC_ALL=C
           shopt -s nullglob
-          assets=(magpie-v2-*.tar.gz magpie-v2-*.zip)
-          if [[ "${#assets[@]}" -ne 4 ]]; then
-            echo "Expected 4 release archives, found ${#assets[@]}:" >&2
+          assets=(Magpie-*.dmg Magpie-*.zip magpie-v2-*.tar.gz magpie-v2-*.zip)
+          if [[ "${#assets[@]}" -ne 7 ]]; then
+            echo "Expected 7 release assets (3 desktop + 4 CLI), found ${#assets[@]}:" >&2
             printf '  %s\n' "${assets[@]}" >&2
             exit 1
           fi
@@ -257,9 +286,17 @@ jobs:
             cat > release-notes.md <<EOF
           > **Alpha Prerelease (${TAG_NAME}) — For Testing Only**
           >
-          > This prerelease is published for testing only. Start in safe \`open_instant\` or \`fast_hold\` mode with low spend caps and run live \`doctor\` verification before testing any checkout automation.
+          > This prerelease is published for testing only. Start in safe \`open_instant\` or \`fast_hold\` mode with low spend caps and run live checkout verification before testing any payment mode.
 
-          ### Verified Install (SHA-256 checked against \`SHA256SUMS.txt\`)
+          ### Desktop App (No Terminal Needed)
+
+          - **macOS (Apple Silicon M1–M4):** Download \`Magpie-${TAG_NAME}-macos-arm64.dmg\`, drag **Magpie** to **Applications**, and open it. (On first open before Apple notarization, right-click **Magpie** -> **Open**.)
+          - **macOS (Intel):** Download \`Magpie-${TAG_NAME}-macos-x86_64.dmg\`, drag **Magpie** to **Applications**, and open it.
+          - **Windows (x64):** Download \`Magpie-${TAG_NAME}-windows-x86_64.zip\`, extract, and double-click **Magpie.exe**.
+
+          Magpie runs in the menu bar / system tray, opens Setup or Control UI automatically unlocked in your browser, and keeps your browser unlocked across restarts.
+
+          ### CLI / MCP Install (SHA-256 checked against \`SHA256SUMS.txt\`)
 
           **macOS / Linux:**
           \`\`\`bash
@@ -270,14 +307,17 @@ jobs:
           \`\`\`powershell
           \$env:MAGPIE_VERSION="${TAG_NAME}"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/${TAG_NAME}/scripts/install.ps1 | iex
           \`\`\`
-
-          ### First Run
-          Run \`magpie-v2\` with no \`config.json\` to launch the local browser setup wizard on \`127.0.0.1\`.
           EOF
           else
             echo "prerelease=false" >> "${GITHUB_OUTPUT}"
             cat > release-notes.md <<EOF
-          ### Verified Install (SHA-256 checked against \`SHA256SUMS.txt\`)
+          ### Desktop App (No Terminal Needed)
+
+          - **macOS (Apple Silicon M1–M4):** Download \`Magpie-${TAG_NAME}-macos-arm64.dmg\`, drag **Magpie** to **Applications**, and open it.
+          - **macOS (Intel):** Download \`Magpie-${TAG_NAME}-macos-x86_64.dmg\`, drag **Magpie** to **Applications**, and open it.
+          - **Windows (x64):** Download \`Magpie-${TAG_NAME}-windows-x86_64.zip\`, extract, and double-click **Magpie.exe**.
+
+          ### CLI / MCP Install (SHA-256 checked against \`SHA256SUMS.txt\`)
 
           **macOS / Linux:**
           \`\`\`bash
@@ -295,6 +335,8 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
+            release-assets/Magpie-*.dmg
+            release-assets/Magpie-*.zip
             release-assets/magpie-v2-*.tar.gz
             release-assets/magpie-v2-*.zip
             release-assets/SHA256SUMS.txt
@@ -309,6 +351,8 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
+            release-assets/Magpie-*.dmg
+            release-assets/Magpie-*.zip
             release-assets/magpie-v2-*.tar.gz
             release-assets/magpie-v2-*.zip
             release-assets/SHA256SUMS.txt

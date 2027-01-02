@@ -6244,3 +6244,236 @@ async fn all_markets_lazy_warming_and_per_search_rules_api() {
     cdp_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_cookie_csrf_and_single_instance_launch_code_invariants() {
+    use magpie_v2::setup_ui::{build_setup_router, SetupUiOptions};
+    use magpie_v2::ui::ui_router_with_launch;
+    let dir = std::env::temp_dir().join(format!("magpie_cookie_csrf_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = make_test_config(ExecutionMode::FastHold, false);
+    let store = Store::open_in_memory().unwrap();
+    let registry = cfg.build_market_registry().unwrap();
+    let rules = CompiledEngine::compile(&cfg.purchase, &cfg.feed.search_allowlist, &registry).unwrap();
+    let (cdp_ws, cdp_srv) = spawn_mock_cdp_server(0, 2_000, 299, 170).await;
+    let cdp = CdpClient::connect(&cdp_ws).await.unwrap();
+    let pool = WarmTabPool::new(cdp.clone(), &registry, 1, false);
+    let exec = Arc::new(CdpExecutionEngine::new(cdp, pool));
+    let orch = Orchestrator::new(cfg.clone(), registry, rules, store, exec);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let (router, ui_tok, mcp_tok, launch_handle) =
+        ui_router_with_launch(Arc::clone(&orch), Some(port), None, None);
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Exchange single-use launch code -> sets HttpOnly + SameSite=Strict cookie
+    let code = launch_handle.mint_launch_code(60);
+    let ex_resp = http
+        .post(format!("{base}/api/session/exchange"))
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ex_resp.status(), reqwest::StatusCode::OK);
+    let set_cookie = ex_resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(set_cookie.contains(&format!("magpie_ui_session={ui_tok}")));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_pair = format!("magpie_ui_session={ui_tok}");
+
+    // 2. Cookie authenticates GET /api/status and GET /api/events (SSE) without ?token=
+    let r_get = http
+        .get(format!("{base}/api/status"))
+        .header("Cookie", &cookie_pair)
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_get.status(), reqwest::StatusCode::OK);
+
+    // 3. Cross-site Sec-Fetch-Site is rejected on cookie GET
+    let r_cross_get = http
+        .get(format!("{base}/api/status"))
+        .header("Cookie", &cookie_pair)
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cross_get.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Cookie POST without Origin -> 403
+    let r_post_no_origin = http
+        .post(format!("{base}/api/disarm"))
+        .header("Cookie", &cookie_pair)
+        .header("X-Magpie-Requested-With", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_post_no_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 5. Cookie POST with loopback Origin but missing X-Magpie-Requested-With -> 403 (CSRF defense)
+    let r_post_no_csrf = http
+        .post(format!("{base}/api/disarm"))
+        .header("Cookie", &cookie_pair)
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_post_no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 6. Cookie POST with loopback Origin + Sec-Fetch-Site: same-origin + X-Magpie-Requested-With: 1 -> 200
+    let r_post_ok = http
+        .post(format!("{base}/api/disarm"))
+        .header("Cookie", &cookie_pair)
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Requested-With", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_post_ok.status(), reqwest::StatusCode::OK);
+
+    // 7. MCP token in cookie is strictly rejected with 403
+    let r_mcp_cookie = http
+        .get(format!("{base}/api/status"))
+        .header("Cookie", format!("magpie_ui_session={mcp_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_cookie.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 8. Wrong explicit header alongside valid cookie fails closed (401, no silent fallback)
+    let r_bad_hdr = http
+        .get(format!("{base}/api/status"))
+        .header("Cookie", &cookie_pair)
+        .header("X-Magpie-UI-Token", "wrong_token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_hdr.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 9. POST /api/session/launch-code rejects cookie-only auth (401) and accepts explicit Bearer ui_token
+    let r_mint_cookie = http
+        .post(format!("{base}/api/session/launch-code"))
+        .header("Cookie", &cookie_pair)
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Requested-With", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mint_cookie.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let r_mint_hdr = http
+        .post(format!("{base}/api/session/launch-code"))
+        .header("Authorization", format!("Bearer {ui_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mint_hdr.status(), reqwest::StatusCode::OK);
+    let minted_body: serde_json::Value = r_mint_hdr.json().await.unwrap();
+    let minted_code = minted_body["code"].as_str().unwrap().to_string();
+    assert_eq!(minted_code.len(), 64);
+
+    let r_redeem = http
+        .post(format!("{base}/api/session/exchange"))
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": minted_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_redeem.status(), reqwest::StatusCode::OK);
+
+    // 10. POST /api/session/cookie validates token + sets HttpOnly SameSite=Strict cookie
+    let r_set_cookie = http
+        .post(format!("{base}/api/session/cookie"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .header("Origin", &base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Magpie-Requested-With", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_set_cookie.status(), reqwest::StatusCode::OK);
+    assert!(r_set_cookie
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("HttpOnly; SameSite=Strict"));
+
+    // 11. Setup UI cookie + CSRF protection
+    let setup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let setup_port = setup_listener.local_addr().unwrap().port();
+    let setup_base = format!("http://127.0.0.1:{setup_port}");
+    let (setup_router, setup_tok, setup_launch, _rx) = build_setup_router(SetupUiOptions {
+        config_path: dir.join("setup_cookie_cfg.json"),
+        cdp_port_override: None,
+        user_data_dir_override: None,
+        feed_base_url: "http://127.0.0.1:19999".to_string(),
+        env_token: None,
+        expected_port: Some(setup_port),
+    });
+    let setup_srv = tokio::spawn(async move {
+        let _ = axum::serve(setup_listener, setup_router).await;
+    });
+
+    let scode = setup_launch.mint_launch_code(60);
+    let s_ex = http
+        .post(format!("{setup_base}/setup/api/session/exchange"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "code": scode }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s_ex.status(), reqwest::StatusCode::OK);
+    let s_set_cookie = s_ex
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(s_set_cookie.contains(&format!("magpie_setup_session={setup_tok}")));
+    assert!(s_set_cookie.contains("HttpOnly; SameSite=Strict"));
+
+    let s_state = http
+        .get(format!("{setup_base}/setup/api/state"))
+        .header("Cookie", format!("magpie_setup_session={setup_tok}"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s_state.status(), reqwest::StatusCode::OK);
+
+    let s_post_no_csrf = http
+        .post(format!("{setup_base}/setup/api/save"))
+        .header("Cookie", format!("magpie_setup_session={setup_tok}"))
+        .header("Origin", &setup_base)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "bearer_token": "vni_cookie_test_123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s_post_no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+    setup_srv.abort();
+    srv.abort();
+    cdp_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1368,6 +1368,22 @@ impl Orchestrator {
         self.panic_stop.load(Ordering::Acquire)
     }
 
+    /// Lightweight, lock-brief snapshot `(panic_active, armed, mode)` for desktop menu-bar status.
+    pub fn desktop_status_summary(&self) -> (bool, bool, ExecutionMode) {
+        let panic = self.is_panicked();
+        match self.control.lock() {
+            Ok(ctrl) => {
+                let armed_now = ctrl.armed
+                    && ctrl
+                        .armed_until
+                        .map(|until| Utc::now() < until)
+                        .unwrap_or(false);
+                (panic, armed_now && !panic, ctrl.mode)
+            }
+            Err(_) => (panic, false, self.config.purchase.mode),
+        }
+    }
+
     /// Disarms immediately under `control` lock, invalidates arm epoch, cancels pending PromptedPay
     /// approvals, and returns the count of already-dispatched post-CAS payment operations (P1-04).
     pub fn disarm(&self, reason: &str) -> usize {

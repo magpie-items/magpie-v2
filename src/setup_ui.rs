@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +157,42 @@ fn is_allowed_origin_header(origin: &str, expected_port: Option<u16>) -> bool {
     is_allowed_loopback_host_header(rest, expected_port)
 }
 
+const SETUP_SESSION_COOKIE_NAME: &str = "magpie_setup_session";
+
+fn extract_cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    let v_trimmed = v.trim();
+                    if !v_trimmed.is_empty() {
+                        return Some(v_trimmed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_setup_cookie_header(token: &str) -> Option<HeaderValue> {
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    HeaderValue::from_str(&format!(
+        "{SETUP_SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/"
+    ))
+    .ok()
+}
+
 fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
     let (scheme, token) = raw.split_once(' ')?;
@@ -252,18 +288,53 @@ async fn setup_security_middleware(
         }
     }
 
-    // 4. Per-session setup token required on every `/setup/api/*` route except single-use exchange
+    // 4. Per-session setup token (header or HttpOnly same-origin cookie) required on every `/setup/api/*` route except exchange
     if path.starts_with("/setup/api/") && !(path == "/setup/api/session/exchange" && is_post) {
         let header_tok = req
             .headers()
             .get("x-magpie-setup-token")
             .and_then(|v| v.to_str().ok());
         let bearer_tok = extract_bearer_token(req.headers());
-        let authorized = header_tok
-            .or(bearer_tok)
+        let explicit_candidate = header_tok.or(bearer_tok);
+        let cookie_candidate = extract_cookie_value(req.headers(), SETUP_SESSION_COOKIE_NAME);
+        let explicit_ok = explicit_candidate
             .map(|t| token_matches(t, &state.setup_token))
             .unwrap_or(false);
-        if !authorized {
+        let cookie_ok = !explicit_ok
+            && explicit_candidate.is_none()
+            && cookie_candidate
+                .map(|t| token_matches(t, &state.setup_token))
+                .unwrap_or(false);
+        if cookie_ok {
+            if let Some(sfs) = req
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+            {
+                if !sfs.eq_ignore_ascii_case("same-origin") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "ok": false, "error": "cross_site_setup_request_blocked" })),
+                    )
+                        .into_response();
+                }
+            }
+            if is_post {
+                let csrf_hdr = req
+                    .headers()
+                    .get("x-magpie-requested-with")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(false);
+                if !csrf_hdr {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "ok": false, "error": "csrf_header_required_for_setup_cookie_post" })),
+                    )
+                        .into_response();
+                }
+            }
+        } else if !explicit_ok {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "ok": false, "error": "setup_token_required" })),
@@ -333,12 +404,37 @@ pub fn build_setup_router(
     (router, setup_token, launch_handle, finish_rx)
 }
 
+/// Optional desktop hooks for `run_browser_setup_with_hooks`.
+pub struct SetupSessionHooks {
+    pub shutdown_rx: Option<watch::Receiver<bool>>,
+    pub on_ready: Option<Box<dyn FnOnce(String, SetupLaunchHandle) + Send>>,
+}
+
 /// Runs the local Browser GUI Setup wizard on loopback (`127.0.0.1:43121`, or an ephemeral
 /// loopback port if 43121 is busy) and returns whether the user chose to start Magpie immediately.
 pub async fn run_browser_setup(
     config_path: &Path,
     cdp_port_override: Option<u16>,
     user_data_dir_override: Option<PathBuf>,
+) -> Result<SetupOutcome> {
+    run_browser_setup_with_hooks(
+        config_path,
+        cdp_port_override,
+        user_data_dir_override,
+        SetupSessionHooks {
+            shutdown_rx: None,
+            on_ready: None,
+        },
+    )
+    .await
+}
+
+/// Runs the local Browser GUI Setup wizard with optional desktop lifecycle & launch hooks.
+pub async fn run_browser_setup_with_hooks(
+    config_path: &Path,
+    cdp_port_override: Option<u16>,
+    user_data_dir_override: Option<PathBuf>,
+    mut hooks: SetupSessionHooks,
 ) -> Result<SetupOutcome> {
     if let Err(msg) = validate_config_path_not_symlink(config_path) {
         bail!("refusing setup: {msg}");
@@ -373,6 +469,10 @@ pub async fn run_browser_setup(
         env_token,
         expected_port: Some(bound_port),
     });
+
+    if let Some(on_ready) = hooks.on_ready.take() {
+        on_ready(setup_url.clone(), launch_handle.clone());
+    }
 
     // Launch browser via an ephemeral 0600 redirect file carrying ONLY a single-use 60s code
     struct ClearLauncherOnDrop(Arc<Mutex<Option<EphemeralLauncherGuard>>>);
@@ -432,7 +532,22 @@ pub async fn run_browser_setup(
 
     let outcome_cell: Arc<Mutex<SetupOutcome>> = Arc::new(Mutex::new(SetupOutcome::Exit));
     let outcome_c = Arc::clone(&outcome_cell);
+    let mut external_shutdown_rx = hooks.shutdown_rx.take();
     let shutdown_signal = async move {
+        let external_fut = async {
+            if let Some(rx) = external_shutdown_rx.as_mut() {
+                loop {
+                    if *rx.borrow() {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             res = finish_rx => {
                 if let Ok(outcome) = res {
@@ -440,6 +555,9 @@ pub async fn run_browser_setup(
                         *g = outcome;
                     }
                 }
+            }
+            _ = external_fut => {
+                tracing::info!("Setup UI received external shutdown signal");
             }
             _ = tokio::signal::ctrl_c() => {
                 println!("\nSetup cancelled.");
@@ -476,13 +594,14 @@ struct ExchangePayload {
 async fn post_setup_exchange(
     State(state): State<SetupState>,
     Json(body): Json<ExchangePayload>,
-) -> (StatusCode, Json<Value>) {
+) -> Response {
     let candidate = body.code.trim();
     if candidate.len() != 64 || !candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "invalid_launch_code" })),
-        );
+        )
+            .into_response();
     }
     let mut guard = match state.launch_slot.lock() {
         Ok(g) => g,
@@ -490,28 +609,36 @@ async fn post_setup_exchange(
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "ok": false, "error": "launch_slot_poisoned" })),
-            );
+            )
+                .into_response();
         }
     };
     let Some(entry) = guard.as_mut() else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "launch_code_unavailable_or_used" })),
-        );
+        )
+            .into_response();
     };
     if Utc::now() > entry.expires_at {
         *guard = None;
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "launch_code_expired" })),
-        );
+        )
+            .into_response();
     }
     if token_matches(candidate, &entry.code) {
         *guard = None;
-        (
+        let mut resp = (
             StatusCode::OK,
             Json(json!({ "ok": true, "setup_token": state.setup_token.as_str() })),
         )
+            .into_response();
+        if let Some(cookie_val) = build_setup_cookie_header(state.setup_token.as_str()) {
+            resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
+        }
+        resp
     } else {
         entry.failed_attempts = entry.failed_attempts.saturating_add(1);
         if entry.failed_attempts >= 3 {
@@ -521,6 +648,7 @@ async fn post_setup_exchange(
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "invalid_launch_code" })),
         )
+            .into_response()
     }
 }
 
@@ -1550,11 +1678,13 @@ function showView(viewName) {
 }
 
 async function setupApi(path, method = "GET", body = null) {
-  const headers = { "X-Magpie-Setup-Token": SETUP_TOKEN };
+  const headers = { "X-Magpie-Requested-With": "1" };
+  if (SETUP_TOKEN) headers["X-Magpie-Setup-Token"] = SETUP_TOKEN;
   if (body !== null) headers["Content-Type"] = "application/json";
   try {
     const res = await fetch(path, {
       method,
+      credentials: "same-origin",
       headers,
       body: body !== null ? JSON.stringify(body) : null,
     });
@@ -1647,7 +1777,11 @@ async function initAuth() {
       history.replaceState(null, "", window.location.pathname + window.location.search);
       const res = await fetch("/setup/api/session/exchange", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Magpie-Requested-With": "1",
+        },
         body: JSON.stringify({ code }),
       });
       const data = await res.json().catch(() => ({}));
@@ -1659,10 +1793,8 @@ async function initAuth() {
       SETUP_TOKEN = (sessionStorage.getItem("magpie_setup_token") || "").trim();
     }
   } catch {}
-  if (SETUP_TOKEN) {
-    const ok = await loadState();
-    if (ok) return;
-  }
+  const ok = await loadState();
+  if (ok) return;
   document.getElementById("unlock-card").classList.remove("hidden");
 }
 

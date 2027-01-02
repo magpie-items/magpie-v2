@@ -728,6 +728,11 @@ impl Store {
                 );
                 CREATE INDEX IF NOT EXISTS idx_attempts_state_created
                     ON purchase_attempts(state, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_attempts_created
+                    ON purchase_attempts(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_attempts_non_skipped_created
+                    ON purchase_attempts(created_at DESC, mode, state)
+                    WHERE state != 'skipped';
                 CREATE INDEX IF NOT EXISTS idx_attempts_checkout_created
                     ON purchase_attempts(crossed_checkout, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_attempts_market_item
@@ -759,6 +764,8 @@ impl Store {
                     reason TEXT,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_attempt_transitions_attempt_to_state
+                    ON attempt_transitions(attempt_id, to_state);
 
                 CREATE TABLE IF NOT EXISTS latency_traces (
                     trace_id TEXT PRIMARY KEY,
@@ -2170,6 +2177,7 @@ impl Store {
                  FROM purchase_attempts pa
                  WHERE pa.mode = 'fast_hold'
                    AND pa.created_at >= ?1
+                   AND pa.state != 'skipped'
                    AND (
                        pa.state IN ('held', 'released')
                        OR EXISTS (
@@ -3024,5 +3032,48 @@ mod tests {
         assert!(!store
             .check_and_record_repost("UK", "1003", "fp_abc", 600, now + Duration::seconds(601))
             .unwrap());
+    }
+
+    #[test]
+    fn seven_day_summary_uses_indexes_without_quadratic_transition_scan() {
+        let store = Store::open_in_memory().unwrap();
+        let plan_lines: Vec<String> = store
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT COUNT(*)
+                     FROM purchase_attempts pa
+                     WHERE pa.mode = 'fast_hold'
+                       AND pa.created_at >= ?1
+                       AND pa.state != 'skipped'
+                       AND (
+                           pa.state IN ('held', 'released')
+                           OR EXISTS (
+                               SELECT 1 FROM attempt_transitions t
+                               WHERE t.attempt_id = pa.attempt_id AND t.to_state = 'held'
+                           )
+                       )",
+                )?;
+                let rows = stmt.query_map(params!["2026-01-01T00:00:00Z"], |r| r.get::<_, String>(3))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .unwrap();
+        let joined = plan_lines.join(" | ");
+        assert!(
+            joined.contains("idx_attempts_non_skipped_created"),
+            "expected partial non-skipped index in plan, got: {joined}"
+        );
+        assert!(
+            joined.contains("idx_attempt_transitions_attempt_to_state"),
+            "expected attempt_transitions index in plan, got: {joined}"
+        );
+        assert!(
+            !joined.contains("SCAN t"),
+            "must never full-scan attempt_transitions, got: {joined}"
+        );
     }
 }

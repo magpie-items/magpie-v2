@@ -877,6 +877,107 @@ pub fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
     validate_ui_token(&raw)
 }
 
+/// Generates a 256-bit hex token using two random UUIDv4 values hashed through SHA-256.
+pub fn generate_random_token_hex() -> String {
+    let mut h = Sha256::new();
+    h.update(uuid::Uuid::new_v4().as_bytes());
+    h.update(uuid::Uuid::new_v4().as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// Loads an existing owner-only (`0600`) token file or creates a fresh 256-bit token atomically.
+/// Fails closed if an existing path is a symlink, directory, or readable by group/other.
+pub fn load_or_create_secure_token_file(
+    path: &Path,
+    explicit_token: Option<&str>,
+    force_rotate: bool,
+) -> Result<String, ConfigError> {
+    if let Some(tok) = explicit_token {
+        let valid = validate_ui_token(tok)?;
+        write_secure_token_file(path, &valid)?;
+        return Ok(valid);
+    }
+    if !force_rotate {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ConfigError::Validation(format!(
+                        "API/MCP token file {} must be a regular non-symlink file",
+                        path.display()
+                    )));
+                }
+                enforce_owner_only_permissions(path)?;
+                let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+                if let Ok(valid) = validate_ui_token(&raw) {
+                    return Ok(valid);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        }
+    }
+    let fresh = generate_random_token_hex();
+    write_secure_token_file(path, &fresh)?;
+    Ok(fresh)
+}
+
+/// Resolves the OS-standard config path for the zero-CLI desktop app.
+/// On macOS, preserves an existing `~/.config/magpie-v2/config.json` automatically so
+/// alpha CLI users upgrading to `Magpie.app` keep their config, database, and searches.
+pub fn default_desktop_config_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            let home_dir = PathBuf::from(home);
+            let legacy = home_dir
+                .join(".config")
+                .join("magpie-v2")
+                .join("config.json");
+            if legacy.exists() {
+                return legacy;
+            }
+            return home_dir
+                .join("Library")
+                .join("Application Support")
+                .join("Magpie")
+                .join("config.json");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+            return PathBuf::from(appdata).join("Magpie").join("config.json");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+            return PathBuf::from(profile)
+                .join(".config")
+                .join("magpie-v2")
+                .join("config.json");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+            return PathBuf::from(xdg).join("magpie-v2").join("config.json");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("magpie-v2")
+                .join("config.json");
+        }
+    }
+    PathBuf::from("config.json")
+}
+
 /// Resolves the default owner-only human Control UI/API token file path.
 pub fn resolve_ui_token_path(cfg: &AppConfig) -> PathBuf {
     if let Some(p) = &cfg.ui.token_file {
@@ -1529,6 +1630,42 @@ mod tests {
             AppConfig::load_from_path(&file),
             Err(ConfigError::InsecurePermissions { .. })
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuses_and_rotates_secure_token_file_fail_closed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("magpie_tok_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join(".magpie-v2-api.token");
+
+        let first = load_or_create_secure_token_file(&tok_path, None, false).unwrap();
+        assert_eq!(first.len(), 64);
+
+        // Reuses identical token on restart
+        let second = load_or_create_secure_token_file(&tok_path, None, false).unwrap();
+        assert_eq!(first, second);
+
+        // Rotates cleanly when requested
+        let rotated = load_or_create_secure_token_file(&tok_path, None, true).unwrap();
+        assert_ne!(first, rotated);
+
+        // Fails closed on loose permissions
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_or_create_secure_token_file(&tok_path, None, false),
+            Err(ConfigError::InsecurePermissions { .. })
+        ));
+
+        // Fails closed on symlinks
+        let target = dir.join("real_tok");
+        write_secure_token_file(&target, &rotated).unwrap();
+        let sym = dir.join("sym_tok");
+        symlink(&target, &sym).unwrap();
+        assert!(load_or_create_secure_token_file(&sym, None, false).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 

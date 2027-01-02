@@ -381,6 +381,56 @@ pub fn write_ephemeral_ui_launcher(
     Ok(EphemeralLauncherGuard { path: file_path })
 }
 
+/// Opens a strictly validated loopback `http://127.0.0.1:<port>` URL in the user's browser.
+pub fn open_loopback_url_in_browser(ui_url: &str) -> Result<(), String> {
+    let valid_url = validate_loopback_http_ui_url(ui_url).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("/usr/bin/open");
+        c.arg(&valid_url);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(&valid_url);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .ok_or_else(|| "SystemRoot environment variable is unavailable".to_string())?;
+        let rundll = sys_root.join("System32").join("rundll32.exe");
+        let meta = fs::symlink_metadata(&rundll)
+            .map_err(|e| format!("cannot inspect {}: {e}", rundll.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular browser helper {}",
+                rundll.display()
+            ));
+        }
+        let mut c = Command::new(&rundll);
+        c.arg("url.dll,FileProtocolHandler").arg(&valid_url);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = valid_url;
+        return Err("browser launch is unsupported on this OS".to_string());
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch system browser: {e}"))
+    }
+}
+
 /// Opens a local file path in the user's default browser without passing any secret in argv.
 /// Canonicalizes the path, guards options with `--` on macOS, and resolves the absolute
 /// `%SystemRoot%\System32\rundll32.exe` path on Windows to prevent current-directory hijacking.

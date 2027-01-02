@@ -1,6 +1,6 @@
-# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.7`)
+# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.8`)
 
-> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.7`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
+> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.8`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
 
 Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted API / SSE / webhook feeds**, **Vinted auto-reserve (`fast_hold`)**, and **Vinted autobuy / autocop** across **27 Vinted markets** (`vinted.co.uk`, `vinted.fr`, `vinted.de`, `vinted.it`, `vinted.es`, `vinted.nl`, `vinted.pl`, `vinted.com`, `vinted.com.au`, and EU/UK regions). Magpie v2 connects to [Vinotify](https://vinotify.me) Integration API alerts or local webhooks, speaks raw Chrome DevTools Protocol (CDP) over WebSockets with zero Playwright and zero Node.js overhead, and includes a browser GUI setup wizard, local HTTP control API, and MCP server.
 
@@ -43,20 +43,32 @@ Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted
 - **27-Market Registry + `doctor` Proof Binding:** Exact HTTPS origins, whole-label matching, hard deny list, and `doctor` proofs bound to `(tool_version, probe_fingerprint, labels_hash)`.
 - **Financial & Unsettled-Payment Guards:** Exact sum check (`item + postage + fee === total`), single item ID match, single selected Bank card radio, zero Vinted balance, zero extra checkboxes/switches, zero unknown payment controls, inline `AtomicBool` Panic check, atomic SQLite `BEGIN IMMEDIATE` CAS `claim_pay_click`, identity-bound order confirmation, and automatic disarm/lock while any payment is unsettled.
 
-## Quick Start (3 Steps)
+## Quick Start — Desktop App (No Terminal Needed)
 
-### 1. Install `magpie-v2` (Alpha `v2.0.0-alpha.7`)
+1. **Download Magpie** from the [latest GitHub Release](https://github.com/magpie-items/magpie-v2/releases):
+   - **macOS (Apple Silicon M1–M4):** `Magpie-v2.0.0-alpha.8-macos-arm64.dmg` — open the `.dmg` and drag **Magpie** to **Applications**. (Before Apple notarization is added, right-click **Magpie** -> **Open** on the first launch.)
+   - **macOS (Intel):** `Magpie-v2.0.0-alpha.8-macos-x86_64.dmg` — open the `.dmg` and drag **Magpie** to **Applications**.
+   - **Windows (x64):** `Magpie-v2.0.0-alpha.8-windows-x86_64.zip` — extract and double-click **Magpie.exe**.
+2. **Double-click Magpie:**
+   - Magpie starts quietly in your macOS menu bar or Windows system tray with no terminal window.
+   - On first run, Magpie opens Setup in your browser already unlocked. Paste your Vinotify token, sign in to Vinted in Chrome, run a checkout check, and click **Start Magpie**.
+   - On every later visit, your browser stays unlocked automatically via a loopback `HttpOnly; SameSite=Strict` cookie (no API token copying needed).
+   - Use the menu-bar / tray icon anytime to **Open Magpie**, **Stop everything** (instant panic stop even when the browser is closed), or **Quit Magpie**.
 
-**macOS / Linux (verified SHA-256 alpha binary):**
+## Quick Start — CLI & MCP (`v2.0.0-alpha.8`)
+
+### 1. Install `magpie-v2` CLI (SHA-256 verified)
+
+**macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.7/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.7 sh
+curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.8/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.8 sh
 ```
 
-**Windows PowerShell (verified SHA-256 alpha binary):**
+**Windows PowerShell:**
 
 ```powershell
-$env:MAGPIE_VERSION="v2.0.0-alpha.7"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.7/scripts/install.ps1 | iex
+$env:MAGPIE_VERSION="v2.0.0-alpha.8"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.8/scripts/install.ps1 | iex
 ```
 
 Or build from source:
@@ -65,6 +77,8 @@ Or build from source:
 git clone https://github.com/magpie-items/magpie-v2.git
 cd magpie-v2
 cargo build --release --locked
+# Optional: build the zero-CLI desktop tray app too
+cargo build --release --locked --features desktop --bin magpie-desktop
 ```
 
 ### 2. Run `magpie-v2` (opens the Browser GUI Setup on first run)
@@ -85,7 +99,7 @@ You can re-open the browser setup wizard anytime with `magpie-v2 --setup`, or us
 magpie-v2 --open
 ```
 
-`--open` launches your browser via an ephemeral `0600` redirect file carrying a single-use 60-second launch code exchanged over loopback `POST /api/session/exchange` (zero tokens on command lines, zero tokens embedded in `GET /` HTML).
+`--open` launches your browser via an ephemeral `0600` redirect file carrying a single-use 60-second launch code exchanged over loopback `POST /api/session/exchange` (zero tokens on command lines, zero tokens embedded in `GET /` HTML). That exchange also sets a persistent loopback `HttpOnly; SameSite=Strict` cookie paired with your owner-only `0600` `.magpie-v2-api.token` file, so reopening `http://127.0.0.1:43121` stays unlocked across restarts. Pass `--rotate-tokens` to regenerate fresh API and MCP tokens at any time.
 
 ### Manual / Advanced CLI Commands
 
@@ -115,7 +129,7 @@ magpie-v2 --config config.json --print-mcp-config --mcp-client claude
 When running, `magpie-v2` exposes both a loopback HTTP API and a Streamable HTTP MCP server on `http://127.0.0.1:43121` with **strictly separated credentials**:
 
 - **Authentication & Credential Isolation:**
-  - **Human Control UI & HTTP API (`/api/*`):** Requires the human UI token (`Authorization: Bearer <UI_TOKEN>` or `X-Magpie-UI-Token: <UI_TOKEN>`). Written atomically at startup to an owner-only (`0600`) file (`.magpie-v2-api.token` beside `storage.db_path`, or `ui.token_file`, or set via `MAGPIE_UI_TOKEN`). Unauthenticated `GET /` HTML never embeds any token; paste the token into the console unlock bar (stored in `sessionStorage` only).
+  - **Human Control UI & HTTP API (`/api/*`):** Requires the human UI token (`Authorization: Bearer <UI_TOKEN>`, `X-Magpie-UI-Token: <UI_TOKEN>`, or a loopback `HttpOnly; SameSite=Strict` browser session cookie paired with loopback `Origin`, `Sec-Fetch-Site: same-origin`, and `X-Magpie-Requested-With: 1` on `POST` requests). Written atomically to an owner-only (`0600`) file (`.magpie-v2-api.token` beside `storage.db_path`, or `ui.token_file`, or set via `MAGPIE_UI_TOKEN`) and reused across restarts unless `--rotate-tokens` is passed. Unauthenticated `GET /` HTML never embeds any token.
   - **Scoped MCP Endpoint (`POST /mcp`):** Requires a separate scoped MCP token (`Authorization: Bearer <MCP_TOKEN>` or `X-Magpie-MCP-Token: <MCP_TOKEN>`). Written atomically to `.magpie-v2-mcp.token` (`0600`, or `ui.mcp_token_file`, or `MAGPIE_MCP_TOKEN`). An MCP token is strictly rejected (`403 Forbidden`) on every `/api/*` endpoint.
   - Both endpoints enforce strict loopback `Host`, loopback `Origin` (when present), and a 256 KiB body limit.
 - **Key HTTP API endpoints (human UI token):**
@@ -147,6 +161,10 @@ curl -sS -X POST -H "Authorization: Bearer ${UI_TOKEN}" -H "Content-Type: applic
 
 - **MCP via Streamable HTTP (`POST http://127.0.0.1:43121/mcp`):** Supports MCP `2025-06-18` and `2024-11-05` (`initialize`, `tools/list`, `tools/call`, `ping`) with `Authorization: Bearer <MCP_TOKEN>`.
 - **Fail-closed MCP boundaries:** `ui.mcp_allow_turbo_arm` defaults to `false` (blocking MCP from arming `turbo_auto_pay`), `magpie_update_limits` can tighten limits or restore up to `config.json` baseline but never exceed `config.json`, and PromptedPay approval, payment reconciliation, and Reselling V3 export are excluded from MCP and blocked by credential scoping.
+
+## Roadmap
+
+- **Dedicated Desktop App Window (Tauri v2):** Wrap the Control UI and Setup UI inside a standalone native desktop window with built-in auto-updates, Apple Developer ID notarization (zero Gatekeeper warning on macOS), and Windows Authenticode installer signing (zero SmartScreen warning on Windows).
 
 ## Verification
 

@@ -127,6 +127,8 @@ fn extract_query_token(query: Option<&str>) -> Option<&str> {
     None
 }
 
+const UI_SESSION_COOKIE_NAME: &str = "magpie_ui_session";
+
 fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
     let (scheme, token) = raw.split_once(' ')?;
@@ -135,6 +137,71 @@ fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn extract_cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    let v_trimmed = v.trim();
+                    if !v_trimmed.is_empty() {
+                        return Some(v_trimmed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_cookie_safe_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn build_session_cookie_header(token: &str) -> Option<HeaderValue> {
+    if !is_cookie_safe_token(token) {
+        return None;
+    }
+    HeaderValue::from_str(&format!(
+        "{UI_SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
+    ))
+    .ok()
+}
+
+fn has_valid_same_origin_post_headers(
+    headers: &axum::http::HeaderMap,
+    expected_port: Option<u16>,
+) -> Result<(), (&'static str, StatusCode)> {
+    let origin_ok = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|o| is_allowed_origin_header(o, expected_port))
+        .unwrap_or(false);
+    if !origin_ok {
+        return Err(("origin_required_for_cookie_post", StatusCode::FORBIDDEN));
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if !sfs.eq_ignore_ascii_case("same-origin") {
+            return Err(("cross_site_cookie_request_blocked", StatusCode::FORBIDDEN));
+        }
+    }
+    let csrf_hdr = headers
+        .get("x-magpie-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    if !csrf_hdr {
+        return Err(("csrf_header_required_for_cookie_post", StatusCode::FORBIDDEN));
+    }
+    Ok(())
 }
 
 async fn security_guard_middleware(
@@ -215,9 +282,11 @@ async fn security_guard_middleware(
         } else {
             None
         };
-        let candidate = header_tok.or(bearer_tok).or(sse_query_tok);
-        if candidate.is_some_and(|t| token_matches(t, &state.mcp_token))
-            && !candidate.is_some_and(|t| token_matches(t, &state.ui_token))
+        let explicit_candidate = header_tok.or(bearer_tok).or(sse_query_tok);
+        let cookie_candidate = extract_cookie_value(req.headers(), UI_SESSION_COOKIE_NAME);
+        let candidate_for_mcp_check = explicit_candidate.or(cookie_candidate);
+        if candidate_for_mcp_check.is_some_and(|t| token_matches(t, &state.mcp_token))
+            && !candidate_for_mcp_check.is_some_and(|t| token_matches(t, &state.ui_token))
         {
             return (
                 StatusCode::FORBIDDEN,
@@ -225,10 +294,39 @@ async fn security_guard_middleware(
             )
                 .into_response();
         }
-        let authorized = candidate
+        let explicit_ok = explicit_candidate
             .map(|t| token_matches(t, &state.ui_token))
             .unwrap_or(false);
-        if !authorized {
+        let allow_cookie = path != "/api/session/launch-code";
+        let cookie_ok = allow_cookie
+            && !explicit_ok
+            && explicit_candidate.is_none()
+            && cookie_candidate
+                .map(|t| token_matches(t, &state.ui_token))
+                .unwrap_or(false);
+
+        if cookie_ok {
+            if let Some(sfs) = req
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+            {
+                if !sfs.eq_ignore_ascii_case("same-origin") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "ok": false, "error": "cross_site_cookie_request_blocked" })),
+                    )
+                        .into_response();
+                }
+            }
+            if req.method() != Method::GET && req.method() != Method::HEAD {
+                if let Err((err_code, status)) =
+                    has_valid_same_origin_post_headers(req.headers(), state.expected_port)
+                {
+                    return (status, Json(json!({ "ok": false, "error": err_code }))).into_response();
+                }
+            }
+        } else if !explicit_ok {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "ok": false, "error": "ui_token_required" })),
@@ -312,6 +410,8 @@ pub fn ui_router_with_launch(
         .route("/favicon.ico", get(favicon_no_content))
         .route("/mcp", post(post_mcp))
         .route("/api/session/exchange", post(post_session_exchange))
+        .route("/api/session/cookie", post(post_session_cookie))
+        .route("/api/session/launch-code", post(post_session_launch_code))
         .route("/api/status", get(get_status))
         .route("/api/config/public", get(get_public_config))
         .route("/api/searches", get(get_searches))
@@ -439,11 +539,15 @@ async fn post_session_exchange(
     };
     if matched {
         *slot = None;
-        (
+        let mut resp = (
             StatusCode::OK,
             Json(json!({ "ok": true, "ui_token": state.ui_token.as_str() })),
         )
-            .into_response()
+            .into_response();
+        if let Some(cookie_val) = build_session_cookie_header(state.ui_token.as_str()) {
+            resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
+        }
+        resp
     } else {
         (
             StatusCode::UNAUTHORIZED,
@@ -451,6 +555,27 @@ async fn post_session_exchange(
         )
             .into_response()
     }
+}
+
+async fn post_session_cookie(State(state): State<UiState>, req: Request) -> Response {
+    if let Err((err_code, status)) =
+        has_valid_same_origin_post_headers(req.headers(), state.expected_port)
+    {
+        return (status, Json(json!({ "ok": false, "error": err_code }))).into_response();
+    }
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Some(cookie_val) = build_session_cookie_header(state.ui_token.as_str()) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
+    }
+    resp
+}
+
+async fn post_session_launch_code(State(state): State<UiState>) -> Response {
+    let handle = UiLaunchHandle {
+        slot: Arc::clone(&state.launch_slot),
+    };
+    let code = handle.mint_launch_code(60);
+    (StatusCode::OK, Json(json!({ "ok": true, "code": code }))).into_response()
 }
 
 async fn post_mcp(
@@ -1331,7 +1456,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <button class="btn-danger" id="btn-panic" type="button">Stop everything</button>
   </header>
 
-  <section class="surface stack-md" id="auth-bar">
+  <section class="surface stack-md hidden" id="auth-bar">
     <div class="action-row action-row--between">
       <h2 style="margin:0">Unlock control</h2>
       <span class="meta-text" id="auth-status">Locked</span>
@@ -1563,6 +1688,8 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 
 <script>
 let UI_TOKEN = "";
+let COOKIE_AUTH = false;
+const isUnlocked = () => Boolean(UI_TOKEN) || COOKIE_AUTH;
 const fmtMoney = (m, c) => m == null ? "—" : `${(m/100).toFixed(2)} ${c||""}`;
 const MODE_LABELS = {
   open_instant: "Open instant",
@@ -1653,23 +1780,33 @@ async function initTokenFromSessionOrFragment() {
       history.replaceState(null, "", window.location.pathname + window.location.search);
       const res = await fetch("/api/session/exchange", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Magpie-Requested-With": "1"
+        },
         body: JSON.stringify({ code })
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok && data.ui_token) {
         UI_TOKEN = String(data.ui_token).trim();
+        COOKIE_AUTH = true;
         sessionStorage.setItem("magpie_ui_token", UI_TOKEN);
-      } else {
-        UI_TOKEN = (sessionStorage.getItem("magpie_ui_token") || "").trim();
-        if (!UI_TOKEN) {
-          showError("Launch code expired — paste the token from .magpie-v2-api.token.");
-        }
+        updateAuthBar();
+        return;
       }
-      updateAuthBar();
-      return;
     }
     UI_TOKEN = (sessionStorage.getItem("magpie_ui_token") || "").trim();
+    if (!UI_TOKEN) {
+      const probe = await fetch("/api/status", {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { "X-Magpie-Requested-With": "1" }
+      });
+      if (probe.ok) {
+        COOKIE_AUTH = true;
+      }
+    }
   } catch {}
   updateAuthBar();
 }
@@ -1677,7 +1814,7 @@ async function initTokenFromSessionOrFragment() {
 function updateAuthBar() {
   const bar = document.getElementById("auth-bar");
   const statusEl = document.getElementById("auth-status");
-  if (UI_TOKEN) {
+  if (isUnlocked()) {
     bar.classList.add("hidden");
     statusEl.textContent = "Unlocked";
   } else {
@@ -1687,13 +1824,16 @@ function updateAuthBar() {
 }
 
 function connectEventStream() {
-  if (!UI_TOKEN) return;
+  if (!isUnlocked()) return;
   if (eventSource) {
     try { eventSource.close(); } catch {}
     eventSource = null;
   }
   try {
-    eventSource = new EventSource(`/api/events?token=${encodeURIComponent(UI_TOKEN)}`);
+    const sseUrl = COOKIE_AUTH
+      ? "/api/events"
+      : `/api/events?token=${encodeURIComponent(UI_TOKEN)}`;
+    eventSource = new EventSource(sseUrl);
     eventSource.onmessage = () => refresh();
     eventSource.addEventListener("three_ds_challenge", (ev) => {
       try {
@@ -1709,16 +1849,27 @@ function connectEventStream() {
   } catch {}
 }
 
-document.getElementById("btn-unlock").addEventListener("click", () => {
+document.getElementById("btn-unlock").addEventListener("click", async () => {
+  showError("");
   const val = document.getElementById("ui-token-input").value.trim();
   if (!val) return;
   UI_TOKEN = val;
   document.getElementById("ui-token-input").value = "";
-  try { sessionStorage.setItem("magpie_ui_token", UI_TOKEN); } catch {}
-  updateAuthBar();
-  connectEventStream();
-  loadSearches(true);
-  refresh();
+  const cookieRes = await api("/api/session/cookie", "POST", null, true);
+  if (cookieRes.ok) {
+    COOKIE_AUTH = true;
+    try { sessionStorage.setItem("magpie_ui_token", UI_TOKEN); } catch {}
+    updateAuthBar();
+    connectEventStream();
+    loadSearches(true);
+    refresh();
+  } else {
+    UI_TOKEN = "";
+    COOKIE_AUTH = false;
+    try { sessionStorage.removeItem("magpie_ui_token"); } catch {}
+    updateAuthBar();
+    showError("Invalid token. Open Magpie from the menu bar or copy the token from .magpie-v2-api.token.");
+  }
 });
 document.getElementById("search-filter").addEventListener("input", (ev) => {
   searchFilterText = String(ev.target.value || "").trim().toLowerCase();
@@ -2024,10 +2175,16 @@ function playThreeDsChime() {
 }
 
 async function api(path, method="GET", body=null, silent=false) {
-  const headers = { "X-Magpie-UI-Token": UI_TOKEN };
+  const headers = { "X-Magpie-Requested-With": "1" };
+  if (UI_TOKEN) headers["X-Magpie-UI-Token"] = UI_TOKEN;
   if (body) headers["Content-Type"] = "application/json";
   try {
-    const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
+    const res = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers,
+      body: body ? JSON.stringify(body) : null
+    });
     let data = null;
     try {
       data = await res.json();
@@ -2432,13 +2589,29 @@ async function refresh() {
     armedNode.replaceChildren();
     armedNode.appendChild(el("span", "Status unknown", "status-tag status-tag--danger"));
     if (stRes.status === 401 || stRes.status === 403) {
-      document.getElementById("auth-bar").classList.remove("hidden");
-      document.getElementById("auth-status").textContent = "Unlock required";
+      if (UI_TOKEN) {
+        UI_TOKEN = "";
+        try { sessionStorage.removeItem("magpie_ui_token"); } catch {}
+        const cookieProbe = await fetch("/api/status", {
+          method: "GET",
+          credentials: "same-origin",
+          headers: { "X-Magpie-Requested-With": "1" }
+        }).catch(() => null);
+        if (cookieProbe && cookieProbe.ok) {
+          COOKIE_AUTH = true;
+          updateAuthBar();
+          connectEventStream();
+          refresh();
+          return;
+        }
+      }
+      COOKIE_AUTH = false;
+      updateAuthBar();
       if (eventSource) {
         try { eventSource.close(); } catch {}
         eventSource = null;
       }
-      showError("Session unauthorized — unlock again with token from .magpie-v2-api.token.");
+      showError("Session locked. Open Magpie from the menu bar or paste the token from .magpie-v2-api.token.");
     } else {
       showError((stRes.data && stRes.data.error) || `Status refresh failed (HTTP ${stRes.status}).`);
     }
@@ -2720,13 +2893,13 @@ async function refresh() {
 
 (async () => {
   await initTokenFromSessionOrFragment();
-  if (UI_TOKEN) {
+  if (isUnlocked()) {
     connectEventStream();
     loadSearches(true);
     refresh();
   }
 })();
-setInterval(() => { if (UI_TOKEN) refresh(); }, 2000);
+setInterval(() => { if (isUnlocked()) refresh(); }, 2000);
 </script>
 </body>
 </html>

@@ -8,6 +8,7 @@ pub mod feed;
 pub mod markets;
 pub mod mcp;
 pub mod rules;
+pub mod runtime;
 pub mod setup;
 pub mod setup_ui;
 pub mod store;
