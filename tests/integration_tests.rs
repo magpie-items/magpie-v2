@@ -6138,6 +6138,49 @@ async fn all_markets_lazy_warming_and_per_search_rules_api() {
         magpie_v2::cdp::ExecutionOutcome::OpenedTab
     );
 
+    // 6. Bulk search quick actions (`POST /api/searches/bulk`): MCP blocked (403), disarm all,
+    //    apply mode to all, arm all, and verify persistence to disk
+    let r_bulk_mcp = http
+        .post(format!("{ui_base}/api/searches/bulk"))
+        .header("X-Magpie-UI-Token", &mcp_tok)
+        .json(&json!({ "paused": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bulk_mcp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_bulk_disarm = http
+        .post(format!("{ui_base}/api/searches/bulk"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "paused": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bulk_disarm.status(), reqwest::StatusCode::OK);
+    let bulk_d_body: serde_json::Value = r_bulk_disarm.json().await.unwrap();
+    assert_eq!(bulk_d_body["updated"], json!(2));
+    let paused_after_bulk = sample_event_for_search("42", "880066", 1_000, None);
+    assert!(orch.process_feed_event(paused_after_bulk).await.is_empty());
+
+    let r_bulk_arm_mode = http
+        .post(format!("{ui_base}/api/searches/bulk"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "paused": false, "mode": "open_instant" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bulk_arm_mode.status(), reqwest::StatusCode::OK);
+    let reloaded_bulk = AppConfig::load_from_path(&cfg_path).unwrap();
+    assert!(!reloaded_bulk.purchase.rules.searches["42"].paused);
+    assert_eq!(
+        reloaded_bulk.purchase.rules.searches["42"].mode,
+        Some(ExecutionMode::OpenInstant)
+    );
+    assert_eq!(
+        reloaded_bulk.purchase.rules.searches["77"].mode,
+        Some(ExecutionMode::OpenInstant)
+    );
+
     ui_srv.abort();
     cdp_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);

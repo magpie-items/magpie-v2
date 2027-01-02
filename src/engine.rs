@@ -769,6 +769,112 @@ impl Orchestrator {
         Ok(rule)
     }
 
+    /// Atomically updates `paused` and/or `mode` across multiple searches in a single
+    /// rule compilation and a single `0600` config persistence write.
+    pub fn bulk_update_search_rules(
+        &self,
+        search_ids: &[String],
+        paused: Option<bool>,
+        mode_update: Option<Option<ExecutionMode>>,
+    ) -> Result<usize, String> {
+        if paused.is_none() && mode_update.is_none() {
+            return Err("Provide paused and/or mode to update.".to_string());
+        }
+        if matches!(mode_update, Some(Some(ExecutionMode::TurboAutoPay)))
+            && !self.config.purchase.enable_auto_submit
+        {
+            return Err("Auto pay requires enable_auto_submit to be enabled in config.".to_string());
+        }
+
+        let target_ids: Vec<String> = if search_ids.is_empty() {
+            let mut ids: Vec<String> = self
+                .list_searches_with_rules()
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        } else {
+            let mut ids = Vec::with_capacity(search_ids.len());
+            for raw in search_ids {
+                let sid = raw.trim();
+                if sid.is_empty()
+                    || sid.len() > 15
+                    || sid.starts_with('0')
+                    || !sid.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(format!("Invalid search ID '{sid}'."));
+                }
+                if !ids.iter().any(|x| x == sid) {
+                    ids.push(sid.to_string());
+                }
+            }
+            ids
+        };
+
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut rules_cfg = self
+            .rules_config
+            .write()
+            .map_err(|_| "rules_config_lock_poisoned".to_string())?;
+        let mut next_cfg = rules_cfg.clone();
+
+        for sid in &target_ids {
+            let mut rule = next_cfg.searches.get(sid).cloned().unwrap_or_default();
+            if let Some(p) = paused {
+                rule.paused = p;
+            }
+            if let Some(m) = mode_update {
+                rule.mode = m;
+            }
+            if rule.is_empty() {
+                next_cfg.searches.remove(sid);
+            } else {
+                next_cfg.searches.insert(sid.clone(), rule);
+            }
+        }
+        next_cfg.validate().map_err(|e| e.to_string())?;
+
+        let mut purchase_copy = self.config.purchase.clone();
+        purchase_copy.rules = next_cfg.clone();
+        let next_compiled = CompiledEngine::compile(
+            &purchase_copy,
+            &self.config.feed.search_allowlist,
+            &self.registry,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let bound_path = self.config_path.lock().ok().and_then(|g| g.clone());
+        if let Some(path) = bound_path {
+            let mut disk_cfg = AppConfig::load_from_path(&path)
+                .map_err(|e| format!("Failed to read config before saving search rules: {e}"))?;
+            disk_cfg.purchase.rules = next_cfg.clone();
+            write_secure_config(&path, &disk_cfg)
+                .map_err(|e| format!("Failed to persist search rules to config: {e}"))?;
+        }
+
+        {
+            let mut compiled_guard = self
+                .rules
+                .write()
+                .map_err(|_| "rules_lock_poisoned".to_string())?;
+            *compiled_guard = next_compiled;
+        }
+        *rules_cfg = next_cfg;
+        drop(rules_cfg);
+
+        let updated = target_ids.len();
+        self.emit(
+            "search_rule_updated",
+            serde_json::json!({ "bulk": true, "updated": updated }),
+        );
+        Ok(updated)
+    }
+
     pub fn active_holds(&self) -> Vec<HeldCheckoutTab> {
         let mut list: Vec<HeldCheckoutTab> = self
             .held_tabs

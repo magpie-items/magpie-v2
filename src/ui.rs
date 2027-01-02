@@ -315,6 +315,7 @@ pub fn ui_router_with_launch(
         .route("/api/status", get(get_status))
         .route("/api/config/public", get(get_public_config))
         .route("/api/searches", get(get_searches))
+        .route("/api/searches/bulk", post(post_searches_bulk))
         .route("/api/searches/{search_id}/rules", post(post_search_rules))
         .route("/api/limits", get(get_limits).post(post_limits))
         .route("/api/holds", get(get_holds))
@@ -503,6 +504,48 @@ async fn get_searches(State(state): State<UiState>) -> Json<Value> {
         "searches": searches,
         "hard_ceilings": RuntimeLimits::hard_ceilings_json(),
     }))
+}
+
+fn deserialize_optional_nullable_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ExecutionMode>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<ExecutionMode>::deserialize(deserializer)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkSearchRulesPayload {
+    #[serde(default)]
+    search_ids: Vec<String>,
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_mode")]
+    mode: Option<Option<ExecutionMode>>,
+}
+
+async fn post_searches_bulk(
+    State(state): State<UiState>,
+    Json(body): Json<BulkSearchRulesPayload>,
+) -> (StatusCode, Json<Value>) {
+    match state
+        .orch
+        .bulk_update_search_rules(&body.search_ids, body.paused, body.mode)
+    {
+        Ok(updated) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "updated": updated,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1086,6 +1129,22 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 .search-filter-input {
   width: 260px !important;
 }
+.searches-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  padding-bottom: var(--space-2);
+  margin-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.searches-bulk-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
 .searches-more {
   margin-top: var(--space-2);
   padding-top: var(--space-2);
@@ -1232,6 +1291,25 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       </div>
       <div class="searches-head-right">
         <input id="search-filter" class="search-filter-input" type="text" placeholder="Filter searches" aria-label="Filter searches" />
+      </div>
+    </div>
+    <div class="searches-bulk-bar" id="searches-bulk-bar">
+      <div class="searches-bulk-group">
+        <button class="btn-compact" id="btn-bulk-arm" type="button">Arm all</button>
+        <button class="btn-compact" id="btn-bulk-disarm" type="button">Disarm all</button>
+      </div>
+      <div class="searches-bulk-group">
+        <div class="select-wrap select-wrap--compact">
+          <select id="bulk-mode" class="select-compact" aria-label="Mode for bulk apply">
+            <option value="">Default mode</option>
+            <option value="open_instant">Open instant</option>
+            <option value="fast_hold">Auto-reserve</option>
+            <option value="prompted_pay">Prompted pay</option>
+            <option value="turbo_auto_pay">Auto pay</option>
+          </select>
+          <svg class="select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <button class="btn-compact" id="btn-bulk-mode" type="button">Apply to all</button>
       </div>
     </div>
     <div id="searches-list"><div class="meta-text">No synced searches yet</div></div>
@@ -1415,6 +1493,30 @@ document.getElementById("btn-unlock").addEventListener("click", () => {
 document.getElementById("search-filter").addEventListener("input", (ev) => {
   searchFilterText = String(ev.target.value || "").trim().toLowerCase();
   renderSearches();
+});
+function filteredSearches() {
+  return syncedSearches.filter((s) => {
+    if (!searchFilterText) return true;
+    const hay = `${s.name || ""} ${(s.markets || []).join(" ")} ${s.id || ""}`.toLowerCase();
+    return hay.includes(searchFilterText);
+  });
+}
+async function applyBulkSearches(payload) {
+  showError("");
+  const targets = filteredSearches();
+  if (!targets.length) return;
+  const body = {
+    search_ids: searchFilterText ? targets.map((s) => s.id) : [],
+    ...payload
+  };
+  const res = await api("/api/searches/bulk", "POST", body);
+  if (res.ok) await loadSearches(true);
+}
+document.getElementById("btn-bulk-arm").addEventListener("click", () => applyBulkSearches({ paused: false }));
+document.getElementById("btn-bulk-disarm").addEventListener("click", () => applyBulkSearches({ paused: true }));
+document.getElementById("btn-bulk-mode").addEventListener("click", () => {
+  const raw = document.getElementById("bulk-mode").value;
+  applyBulkSearches({ mode: raw || null });
 });
 document.getElementById("btn-inflight-dismiss").addEventListener("click", () => {
   document.getElementById("inflight-banner").classList.remove("show");
@@ -1607,15 +1709,29 @@ function makeChevronSvg() {
 function renderSearches() {
   const list = document.getElementById("searches-list");
   const countEl = document.getElementById("searches-count");
+  const bulkBar = document.getElementById("searches-bulk-bar");
   const syncedCount = syncedSearches.filter((s) => s.synced).length;
-  const filtered = syncedSearches.filter((s) => {
-    if (!searchFilterText) return true;
-    const hay = `${s.name || ""} ${(s.markets || []).join(" ")} ${s.id || ""}`.toLowerCase();
-    return hay.includes(searchFilterText);
-  });
+  const armedCount = syncedSearches.filter((s) => !(s.rule && s.rule.paused)).length;
+  const filtered = filteredSearches();
   countEl.textContent = searchFilterText
     ? `${filtered.length} of ${syncedCount} synced`
-    : `${syncedCount} synced`;
+    : `${syncedCount} synced · ${armedCount} armed`;
+  const bulkModeSel = document.getElementById("bulk-mode");
+  if (bulkModeSel) {
+    const turboOpt = bulkModeSel.querySelector('option[value="turbo_auto_pay"]');
+    if (turboOpt) turboOpt.disabled = !autoSubmitConfigured;
+  }
+  const hasTargets = filtered.length > 0;
+  bulkBar.classList.toggle("hidden", syncedSearches.length === 0);
+  const btnBulkArm = document.getElementById("btn-bulk-arm");
+  const btnBulkDisarm = document.getElementById("btn-bulk-disarm");
+  const btnBulkMode = document.getElementById("btn-bulk-mode");
+  btnBulkArm.textContent = searchFilterText ? `Arm ${filtered.length} shown` : "Arm all";
+  btnBulkDisarm.textContent = searchFilterText ? `Disarm ${filtered.length} shown` : "Disarm all";
+  btnBulkMode.textContent = searchFilterText ? `Apply to ${filtered.length}` : "Apply to all";
+  btnBulkArm.disabled = !hasTargets;
+  btnBulkDisarm.disabled = !hasTargets;
+  btnBulkMode.disabled = !hasTargets;
   list.replaceChildren();
   if (!syncedSearches.length) {
     list.appendChild(el("div", "No synced searches yet", "meta-text"));

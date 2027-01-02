@@ -1,6 +1,6 @@
-# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.5`)
+# Magpie v2 (`magpie-v2`) — Rust Vinted Alerts, API Companion & Autobuy Engine (`v2.0.0-alpha.6`)
 
-> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.5`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
+> **Alpha Prerelease — For Testing Only:** Magpie v2 is currently in early public alpha (`v2.0.0-alpha.6`) for testing only. Start in safe `open_instant` or `fast_hold` mode with low spend caps and run live `doctor` checks before testing payment modes.
 
 Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted API / SSE / webhook feeds**, **Vinted auto-reserve (`fast_hold`)**, and **Vinted autobuy / autocop** across **27 Vinted markets** (`vinted.co.uk`, `vinted.fr`, `vinted.de`, `vinted.it`, `vinted.es`, `vinted.nl`, `vinted.pl`, `vinted.com`, `vinted.com.au`, and EU/UK regions). Magpie v2 connects to [Vinotify](https://vinotify.me) Integration API alerts or local webhooks, speaks raw Chrome DevTools Protocol (CDP) over WebSockets with zero Playwright and zero Node.js overhead, and includes a browser GUI setup wizard, local HTTP control API, and MCP server.
 
@@ -45,18 +45,18 @@ Independent open-source Rust companion for real-time **Vinted alerts**, **Vinted
 
 ## Quick Start (3 Steps)
 
-### 1. Install `magpie-v2` (Alpha `v2.0.0-alpha.5`)
+### 1. Install `magpie-v2` (Alpha `v2.0.0-alpha.6`)
 
 **macOS / Linux (verified SHA-256 alpha binary):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.5/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.5 sh
+curl -fsSL https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.6/scripts/install.sh | MAGPIE_VERSION=v2.0.0-alpha.6 sh
 ```
 
 **Windows PowerShell (verified SHA-256 alpha binary):**
 
 ```powershell
-$env:MAGPIE_VERSION="v2.0.0-alpha.5"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.5/scripts/install.ps1 | iex
+$env:MAGPIE_VERSION="v2.0.0-alpha.6"; irm https://raw.githubusercontent.com/magpie-items/magpie-v2/v2.0.0-alpha.6/scripts/install.ps1 | iex
 ```
 
 Or build from source:
@@ -120,7 +120,7 @@ When running, `magpie-v2` exposes both a loopback HTTP API and a Streamable HTTP
   - Both endpoints enforce strict loopback `Host`, loopback `Origin` (when present), and a 256 KiB body limit.
 - **Key HTTP API endpoints (human UI token):**
   - `GET /api/status`, `GET /api/config/public`, `GET /api/searches`, `GET /api/holds`, `GET /api/unsettled`, `GET /api/limits`, `GET /api/telemetry/7d`, `GET /api/latency`, `GET /api/attempts`, `GET /api/events?token=<UI_TOKEN>`, `GET /api/orders/export?format=json|csv`
-  - `POST /api/searches/{search_id}/rules`, `POST /api/arm`, `POST /api/disarm`, `POST /api/mode`, `POST /api/panic`, `POST /api/panic/clear`, `POST /api/cooldown/clear`, `POST /api/limits`, `POST /api/holds/{attempt_id}/focus`, `POST /api/holds/{attempt_id}/release`
+  - `POST /api/searches/bulk`, `POST /api/searches/{search_id}/rules`, `POST /api/arm`, `POST /api/disarm`, `POST /api/mode`, `POST /api/panic`, `POST /api/panic/clear`, `POST /api/cooldown/clear`, `POST /api/limits`, `POST /api/holds/{attempt_id}/focus`, `POST /api/holds/{attempt_id}/release`
   - Human-UI-only financial endpoints (never exposed via MCP and unreachable with an MCP token): `POST /api/approve/{attempt_id}`, `POST /api/reconcile/{attempt_id}`, `POST /api/orders/push-reselling`
 - **Direct `curl` example:**
 
