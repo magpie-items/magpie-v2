@@ -540,6 +540,10 @@ struct UpdateSearchRulePayload {
     estimated_shipping_minor: Option<i64>,
     #[serde(default)]
     highlight_words: Vec<String>,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    mode: Option<ExecutionMode>,
 }
 
 async fn post_search_rules(
@@ -564,6 +568,8 @@ async fn post_search_rules(
         max_estimated_total_minor: body.max_estimated_total_minor,
         estimated_shipping_minor: body.estimated_shipping_minor,
         highlight_words: body.highlight_words,
+        paused: body.paused,
+        mode: body.mode,
     };
     match state.orch.update_search_rule(&search_id, rule) {
         Ok(saved) => (
@@ -1063,11 +1069,31 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   align-items: center;
   gap: var(--space-1);
 }
-.reply-form {
-  display: grid;
-  grid-template-columns: 160px minmax(0, 1fr) auto;
-  gap: var(--space-1);
+.searches-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+.searches-head-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.search-filter-input {
+  width: 260px !important;
+}
+.searches-more {
   margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
 }
 .amt-input {
   width: 144px !important;
@@ -1087,13 +1113,23 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 .search-item:first-child { padding-top: 0; }
 .search-item:last-child { padding-bottom: 0; border-bottom: 0; }
 .search-row {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
 }
 .search-row > div { min-width: 0; }
+.search-controls {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+.btn-arm-toggle {
+  width: 96px;
+  padding: 0 10px;
+}
 .search-editor {
   margin-top: var(--space-2);
   padding-top: var(--space-2);
@@ -1107,9 +1143,14 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   .control-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   table.responsive-table tr.empty-row td::before { display: none; }
 }
+@media (max-width: 768px) {
+  .search-row { grid-template-columns: 1fr; }
+}
 @media (max-width: 640px) {
-  .control-bar, .reply-form { grid-template-columns: 1fr; }
-  .search-row { flex-direction: column; align-items: flex-start; }
+  .control-bar { grid-template-columns: 1fr; }
+  .searches-head { flex-direction: column; align-items: stretch; }
+  .searches-head-right { flex-direction: column; align-items: stretch; }
+  .search-filter-input { width: 100% !important; }
 }
 </style>
 </head>
@@ -1184,9 +1225,14 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   </section>
 
   <section class="surface" id="searches-section">
-    <div class="action-row action-row--between" style="margin-bottom:var(--space-2)">
-      <h2 style="margin:0">Searches</h2>
-      <span class="meta-text" id="searches-count">0 synced</span>
+    <div class="searches-head">
+      <div class="action-row">
+        <h2 style="margin:0">Searches</h2>
+        <span class="meta-text" id="searches-count">0 synced</span>
+      </div>
+      <div class="searches-head-right">
+        <input id="search-filter" class="search-filter-input" type="text" placeholder="Filter searches" aria-label="Filter searches" />
+      </div>
     </div>
     <div id="searches-list"><div class="meta-text">No synced searches yet</div></div>
   </section>
@@ -1207,28 +1253,6 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       </table>
     </div>
   </section>
-
-  <div class="grid-2" style="align-items:start">
-    <section class="surface">
-      <h2>Saved replies</h2>
-      <div id="replies-list"></div>
-      <div class="reply-form">
-        <input id="reply-label" type="text" placeholder="Label" aria-label="Reply label" />
-        <input id="reply-body" type="text" placeholder="Reply text" aria-label="Reply body" />
-        <button id="btn-add-reply" type="button">Add</button>
-      </div>
-    </section>
-
-    <section class="surface stack-md">
-      <h2 style="margin:0">Order export</h2>
-      <div class="action-row">
-        <button id="btn-export-json" type="button">JSON</button>
-        <button id="btn-export-csv" type="button">CSV</button>
-        <button class="btn-primary" id="btn-push-reselling" type="button">Push to Reselling</button>
-      </div>
-      <div class="meta-text" id="export-msg"></div>
-    </section>
-  </div>
 
   <section class="surface">
     <h2>Latency (ms)</h2>
@@ -1301,11 +1325,14 @@ function cell(label, text, cls) {
   return td;
 }
 let chimeEnabled = true;
-let savedReplies = [];
 let syncedSearches = [];
 let lastSearchesJson = "";
 let editingSearchId = null;
+let searchFilterText = "";
+let showAllSearches = false;
 let modeSelectDirty = false;
+let autoSubmitConfigured = false;
+let masterMode = "fast_hold";
 let eventSource = null;
 const reconcileDrafts = new Map();
 
@@ -1382,9 +1409,12 @@ document.getElementById("btn-unlock").addEventListener("click", () => {
   try { sessionStorage.setItem("magpie_ui_token", UI_TOKEN); } catch {}
   updateAuthBar();
   connectEventStream();
-  loadReplies();
   loadSearches(true);
   refresh();
+});
+document.getElementById("search-filter").addEventListener("input", (ev) => {
+  searchFilterText = String(ev.target.value || "").trim().toLowerCase();
+  renderSearches();
 });
 document.getElementById("btn-inflight-dismiss").addEventListener("click", () => {
   document.getElementById("inflight-banner").classList.remove("show");
@@ -1495,88 +1525,35 @@ document.getElementById("btn-clear-cooldown").addEventListener("click", async ()
   refresh();
 });
 
-async function downloadExport(format, filename) {
-  const res = await fetch(`/api/orders/export?format=${encodeURIComponent(format)}`, {
-    headers: { "X-Magpie-UI-Token": UI_TOKEN }
-  });
-  if (!res.ok) {
-    showError(`Export failed (HTTP ${res.status})`);
-    return;
-  }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-  document.getElementById("export-msg").textContent = `Downloaded ${filename}`;
-}
+const MODE_RANK = {
+  open_instant: 0,
+  fast_hold: 1,
+  prompted_pay: 2,
+  turbo_auto_pay: 3
+};
 
-document.getElementById("btn-export-json").addEventListener("click", () => downloadExport("json", "magpie-orders.json"));
-document.getElementById("btn-export-csv").addEventListener("click", () => downloadExport("csv", "magpie-orders.csv"));
-document.getElementById("btn-push-reselling").addEventListener("click", async () => {
-  const r = await api("/api/orders/push-reselling", "POST");
-  if (r.ok) {
-    document.getElementById("export-msg").textContent = `Pushed ${r.data.pushed} order(s).`;
-  }
-});
-
-function renderReplies() {
-  const list = document.getElementById("replies-list");
-  list.replaceChildren();
-  if (!savedReplies.length) {
-    list.appendChild(el("div", "No saved replies", "meta-text"));
-    return;
-  }
-  for (const tpl of savedReplies) {
-    const row = el("div", null, "list-row");
-    const info = document.createElement("div");
-    info.appendChild(el("div", tpl.label, "row-title"));
-    info.appendChild(el("div", tpl.body, "meta-text"));
-    row.appendChild(info);
-    const btns = el("div", null, "table-actions");
-    const copyBtn = el("button", "Copy", "btn-compact");
-    copyBtn.type = "button";
-    copyBtn.addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(tpl.body); copyBtn.textContent = "Copied"; setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200); } catch {}
-    });
-    const delBtn = el("button", "Remove", "btn-compact");
-    delBtn.type = "button";
-    delBtn.addEventListener("click", async () => {
-      const next = savedReplies.filter(x => x.id !== tpl.id);
-      const r = await api("/api/saved-replies", "POST", { templates: next });
-      if (r.ok) { savedReplies = r.data.templates || []; renderReplies(); }
-    });
-    btns.appendChild(copyBtn);
-    btns.appendChild(delBtn);
-    row.appendChild(btns);
-    list.appendChild(row);
-  }
-}
-
-document.getElementById("btn-add-reply").addEventListener("click", async () => {
-  const label = document.getElementById("reply-label").value.trim();
-  const body = document.getElementById("reply-body").value.trim();
-  if (!label || !body) return;
-  const next = savedReplies.concat([{ id: "", label, body }]);
-  const r = await api("/api/saved-replies", "POST", { templates: next });
-  if (r.ok) {
-    savedReplies = r.data.templates || [];
-    document.getElementById("reply-label").value = "";
-    document.getElementById("reply-body").value = "";
-    renderReplies();
-  }
-});
-
-async function loadReplies() {
-  const r = await api("/api/saved-replies", "GET", null, true);
-  if (r.ok && r.data.templates) {
-    savedReplies = r.data.templates;
-    renderReplies();
-  }
+function cloneRulePayload(r, overrides = {}) {
+  return {
+    brands: r.brands || [],
+    sizes: r.sizes || [],
+    conditions: r.conditions || [],
+    title_include_any: r.title_include_any || [],
+    title_exclude_all: r.title_exclude_all || [],
+    min_price_minor: r.min_price_minor != null ? r.min_price_minor : null,
+    max_price_minor: r.max_price_minor != null ? r.max_price_minor : null,
+    currency: r.currency || null,
+    hide_new_sellers: Boolean(r.hide_new_sellers),
+    min_seller_reviews: r.min_seller_reviews != null ? r.min_seller_reviews : null,
+    min_seller_rating: r.min_seller_rating != null ? r.min_seller_rating : null,
+    require_seller_info: Boolean(r.require_seller_info),
+    blocked_sellers: r.blocked_sellers || [],
+    max_estimated_total_minor: r.max_estimated_total_minor != null ? r.max_estimated_total_minor : null,
+    estimated_shipping_minor: r.estimated_shipping_minor != null ? r.estimated_shipping_minor : null,
+    highlight_words: r.highlight_words || [],
+    paused: Boolean(r.paused),
+    mode: r.mode || null,
+    ...overrides
+  };
 }
 
 function searchSummaryText(s) {
@@ -1587,6 +1564,12 @@ function searchSummaryText(s) {
     parts.push(s.markets.join(", "));
   } else {
     parts.push("All markets");
+  }
+  if (r.paused) {
+    parts.push("Disarmed");
+  } else if (r.mode) {
+    const needsHigher = (MODE_RANK[r.mode] || 0) > (MODE_RANK[masterMode] || 0);
+    parts.push(needsHigher ? `${fmtMode(r.mode)} (arm master as ${fmtMode(r.mode)})` : fmtMode(r.mode));
   }
   const rules = [];
   if (r.max_price_minor != null) rules.push(`Max ${fmtMoney(r.max_price_minor, cur)}`);
@@ -1604,23 +1587,98 @@ function searchSummaryText(s) {
   return parts.join(" · ");
 }
 
+function makeChevronSvg() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "select-chevron");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M4 6L8 10L12 6");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.75");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(path);
+  return svg;
+}
+
 function renderSearches() {
   const list = document.getElementById("searches-list");
   const countEl = document.getElementById("searches-count");
   const syncedCount = syncedSearches.filter((s) => s.synced).length;
-  countEl.textContent = `${syncedCount} synced`;
+  const filtered = syncedSearches.filter((s) => {
+    if (!searchFilterText) return true;
+    const hay = `${s.name || ""} ${(s.markets || []).join(" ")} ${s.id || ""}`.toLowerCase();
+    return hay.includes(searchFilterText);
+  });
+  countEl.textContent = searchFilterText
+    ? `${filtered.length} of ${syncedCount} synced`
+    : `${syncedCount} synced`;
   list.replaceChildren();
   if (!syncedSearches.length) {
     list.appendChild(el("div", "No synced searches yet", "meta-text"));
     return;
   }
-  for (const s of syncedSearches) {
+  if (!filtered.length) {
+    list.appendChild(el("div", "No matching searches", "meta-text"));
+    return;
+  }
+  const PAGE_SIZE = 8;
+  const visible = (showAllSearches || searchFilterText) ? filtered : filtered.slice(0, PAGE_SIZE);
+  for (const s of visible) {
     const item = el("div", null, "search-item");
     const row = el("div", null, "search-row");
     const info = document.createElement("div");
     info.appendChild(el("div", s.name || `Search #${s.id}`, "row-title"));
     info.appendChild(el("div", searchSummaryText(s), "meta-text"));
     row.appendChild(info);
+
+    const r = s.rule || {};
+    const ctrls = el("div", null, "search-controls");
+
+    const modeWrap = el("div", null, "select-wrap select-wrap--compact");
+    const modeSel = document.createElement("select");
+    modeSel.className = "select-compact";
+    modeSel.setAttribute("aria-label", `Mode for ${s.name || s.id}`);
+    const modeOpts = [
+      ["", "Default mode"],
+      ["open_instant", "Open instant"],
+      ["fast_hold", "Auto-reserve"],
+      ["prompted_pay", "Prompted pay"],
+      ["turbo_auto_pay", "Auto pay"]
+    ];
+    for (const [val, lbl] of modeOpts) {
+      const opt = el("option", lbl);
+      opt.value = val;
+      if (val === "turbo_auto_pay" && !autoSubmitConfigured) opt.disabled = true;
+      modeSel.appendChild(opt);
+    }
+    modeSel.value = r.mode || "";
+    modeSel.addEventListener("change", async () => {
+      showError("");
+      const nextMode = modeSel.value || null;
+      const payload = cloneRulePayload(r, { mode: nextMode, paused: false });
+      const res = await api(`/api/searches/${encodeURIComponent(s.id)}/rules`, "POST", payload);
+      if (res.ok) await loadSearches(true);
+      else modeSel.value = r.mode || "";
+    });
+    modeWrap.appendChild(modeSel);
+    modeWrap.appendChild(makeChevronSvg());
+    ctrls.appendChild(modeWrap);
+
+    const isArmed = !r.paused;
+    const btnToggle = el("button", isArmed ? "Armed" : "Disarmed", isArmed ? "btn-accent btn-compact btn-arm-toggle" : "btn-compact btn-arm-toggle");
+    btnToggle.type = "button";
+    btnToggle.setAttribute("aria-pressed", isArmed ? "true" : "false");
+    btnToggle.addEventListener("click", async () => {
+      showError("");
+      const payload = cloneRulePayload(r, { paused: isArmed });
+      const res = await api(`/api/searches/${encodeURIComponent(s.id)}/rules`, "POST", payload);
+      if (res.ok) await loadSearches(true);
+    });
+    ctrls.appendChild(btnToggle);
 
     const isOpen = editingSearchId === s.id;
     const btnEdit = el("button", isOpen ? "Close" : "Edit", "btn-compact");
@@ -1629,7 +1687,8 @@ function renderSearches() {
       editingSearchId = isOpen ? null : s.id;
       renderSearches();
     });
-    row.appendChild(btnEdit);
+    ctrls.appendChild(btnEdit);
+    row.appendChild(ctrls);
     item.appendChild(row);
 
     if (isOpen) {
@@ -1702,24 +1761,15 @@ function renderSearches() {
           }
           minRat = parsed;
         }
-        const payload = {
-          brands: r.brands || [],
-          sizes: r.sizes || [],
-          conditions: r.conditions || [],
+        const payload = cloneRulePayload(r, {
           title_include_any: parseWordsInput(fInclude.input.value),
           title_exclude_all: parseWordsInput(fExclude.input.value),
-          min_price_minor: r.min_price_minor != null ? r.min_price_minor : null,
           max_price_minor: pPrice.value,
-          currency: r.currency || null,
           hide_new_sellers: Boolean(chkNew.checked),
           min_seller_reviews: minRev,
           min_seller_rating: minRat,
-          require_seller_info: Boolean(r.require_seller_info),
-          blocked_sellers: r.blocked_sellers || [],
-          max_estimated_total_minor: pTotal.value,
-          estimated_shipping_minor: r.estimated_shipping_minor != null ? r.estimated_shipping_minor : null,
-          highlight_words: r.highlight_words || []
-        };
+          max_estimated_total_minor: pTotal.value
+        });
         const res = await api(`/api/searches/${encodeURIComponent(s.id)}/rules`, "POST", payload);
         if (res.ok) {
           editingSearchId = null;
@@ -1731,24 +1781,15 @@ function renderSearches() {
       bClear.type = "button";
       bClear.addEventListener("click", async () => {
         showError("");
-        const payload = {
-          brands: r.brands || [],
-          sizes: r.sizes || [],
-          conditions: r.conditions || [],
+        const payload = cloneRulePayload(r, {
           title_include_any: [],
           title_exclude_all: [],
-          min_price_minor: r.min_price_minor != null ? r.min_price_minor : null,
           max_price_minor: null,
-          currency: r.currency || null,
           hide_new_sellers: false,
           min_seller_reviews: null,
           min_seller_rating: null,
-          require_seller_info: Boolean(r.require_seller_info),
-          blocked_sellers: r.blocked_sellers || [],
-          max_estimated_total_minor: null,
-          estimated_shipping_minor: r.estimated_shipping_minor != null ? r.estimated_shipping_minor : null,
-          highlight_words: r.highlight_words || []
-        };
+          max_estimated_total_minor: null
+        });
         const res = await api(`/api/searches/${encodeURIComponent(s.id)}/rules`, "POST", payload);
         if (res.ok) {
           editingSearchId = null;
@@ -1771,6 +1812,19 @@ function renderSearches() {
     }
 
     list.appendChild(item);
+  }
+  if (!searchFilterText && filtered.length > PAGE_SIZE) {
+    const remaining = filtered.length - visible.length;
+    const bar = el("div", null, "searches-more");
+    bar.appendChild(el("span", remaining > 0 ? `${remaining} more` : `Showing all ${filtered.length}`, "meta-text"));
+    const btnMore = el("button", remaining > 0 ? `Show all ${filtered.length}` : "Show fewer", "btn-compact");
+    btnMore.type = "button";
+    btnMore.addEventListener("click", () => {
+      showAllSearches = !showAllSearches;
+      renderSearches();
+    });
+    bar.appendChild(btnMore);
+    list.appendChild(bar);
   }
 }
 
@@ -1815,8 +1869,15 @@ async function refresh() {
   const marketsList = st.markets || [];
   const marketLabel = marketsList.length >= 27 ? "All markets" : marketsList.join(", ");
   document.getElementById("meta").textContent = `v${st.tool_version} · ${marketLabel} · ${st.active_profile}`;
+  const prevAuto = autoSubmitConfigured;
+  const prevMode = masterMode;
+  autoSubmitConfigured = Boolean(st.auto_submit_configured);
+  if (st.mode) masterMode = st.mode;
   if (!modeSelectDirty && st.mode) {
     document.getElementById("mode").value = st.mode;
+  }
+  if ((prevAuto !== autoSubmitConfigured || prevMode !== masterMode) && editingSearchId === null) {
+    renderSearches();
   }
 
   const unBanner = document.getElementById("unsettled-banner");
@@ -2063,7 +2124,6 @@ async function refresh() {
   await initTokenFromSessionOrFragment();
   if (UI_TOKEN) {
     connectEventStream();
-    loadReplies();
     loadSearches(true);
     refresh();
   }

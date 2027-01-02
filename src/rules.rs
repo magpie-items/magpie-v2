@@ -27,6 +27,7 @@ pub enum RuleReason {
     MarketNotAllowed,
     CurrencyNotAllowed,
     SearchNotAllowed,
+    SearchPaused,
     EventNotFresh,
     PriceUnreadable,
     ItemPriceExceedsLimit,
@@ -52,6 +53,7 @@ impl RuleReason {
             Self::MarketNotAllowed => "market_not_allowed",
             Self::CurrencyNotAllowed => "currency_not_allowed",
             Self::SearchNotAllowed => "search_not_allowed",
+            Self::SearchPaused => "search_paused",
             Self::EventNotFresh => "event_not_fresh",
             Self::PriceUnreadable => "price_unreadable",
             Self::ItemPriceExceedsLimit => "item_price_exceeds_limit",
@@ -115,6 +117,12 @@ pub struct RuleDef {
     pub estimated_shipping_minor: Option<i64>,
     #[serde(default)]
     pub highlight_words: Vec<String>,
+    /// Quick per-search disarm flag: when true, alerts from this search are skipped even while armed.
+    #[serde(default)]
+    pub paused: bool,
+    /// Optional per-search execution mode override (may downshift from global armed mode, never escalate).
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
 }
 
 impl RuleDef {
@@ -140,6 +148,8 @@ impl RuleDef {
             && self.max_estimated_total_minor.is_none()
             && self.estimated_shipping_minor.is_none()
             && self.highlight_words.is_empty()
+            && !self.paused
+            && self.mode.is_none()
     }
 }
 
@@ -356,6 +366,8 @@ pub struct CompiledRule {
     max_estimated_total_minor: Option<i64>,
     estimated_shipping_minor: Option<i64>,
     highlight_words: Box<[String]>,
+    paused: bool,
+    mode: Option<ExecutionMode>,
 }
 
 impl CompiledRule {
@@ -384,6 +396,8 @@ impl CompiledRule {
             max_estimated_total_minor: def.max_estimated_total_minor,
             estimated_shipping_minor: def.estimated_shipping_minor,
             highlight_words: compile_terms(&def.highlight_words),
+            paused: def.paused,
+            mode: def.mode,
         }
     }
 
@@ -444,6 +458,8 @@ impl CompiledRule {
                 .estimated_shipping_minor
                 .or(base.estimated_shipping_minor),
             highlight_words,
+            paused: own.paused || base.paused,
+            mode: own.mode.or(base.mode),
         };
         Self::from_def(&merged)
     }
@@ -599,6 +615,14 @@ impl CompiledEngine {
         }
     }
 
+    /// Returns any per-search execution mode override configured for `search_id`.
+    pub fn search_mode(&self, search_id: &str) -> Option<ExecutionMode> {
+        self.search_rules
+            .get(search_id)
+            .unwrap_or(&self.default_rule)
+            .mode
+    }
+
     /// Pay gate mirroring Magpie v1: requires explicit `enable_auto_submit` AND all 4 positive caps.
     pub fn pay_gate_reason(&self, mode: ExecutionMode) -> Option<&'static str> {
         if !matches!(mode, ExecutionMode::TurboAutoPay) {
@@ -744,6 +768,10 @@ impl CompiledEngine {
             .search_rules
             .get(item.search_id)
             .unwrap_or(&self.default_rule);
+
+        if rule.paused {
+            reasons.push(RuleReason::SearchPaused);
+        }
 
         // 2. Price bounds (hard policy ceiling + narrowing rule bounds)
         match item.price_minor {

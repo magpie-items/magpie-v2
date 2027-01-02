@@ -203,10 +203,22 @@ select {
   cursor: pointer;
 }
 
+select.select-compact {
+  height: var(--compact-h);
+  padding: 0 34px 0 12px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
 .select-wrap {
   position: relative;
   width: 100%;
   min-width: 0;
+}
+
+.select-wrap--compact {
+  width: 140px;
+  flex-shrink: 0;
 }
 
 .select-chevron {

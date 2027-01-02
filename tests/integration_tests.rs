@@ -6080,6 +6080,64 @@ async fn all_markets_lazy_warming_and_per_search_rules_api() {
     assert_eq!(saved_rule.max_estimated_total_minor, Some(2000));
     assert_eq!(saved_rule.title_exclude_all, vec!["replica"]);
 
+    // 5. Per-search arm/disarm (`paused`) and mode override (`open_instant` downshift allowed,
+    //    `prompted_pay` upshift blocked fail-closed, `turbo_auto_pay` rejected when auto_submit=false)
+    let r_turbo_denied = http
+        .post(format!("{ui_base}/api/searches/42/rules"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "mode": "turbo_auto_pay" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_turbo_denied.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Pause search #42 -> item under cap is skipped with search_paused
+    let r_pause = http
+        .post(format!("{ui_base}/api/searches/42/rules"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "paused": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pause.status(), reqwest::StatusCode::OK);
+    let paused_ev = sample_event_for_search("42", "880033", 1_000, None);
+    assert!(
+        orch.process_feed_event(paused_ev).await.is_empty(),
+        "paused search must be skipped even while master engine is armed"
+    );
+
+    // Unpause search #42 with `prompted_pay` while master is only `fast_hold` -> blocked fail-closed!
+    let r_upshift = http
+        .post(format!("{ui_base}/api/searches/42/rules"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "paused": false, "mode": "prompted_pay" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_upshift.status(), reqwest::StatusCode::OK);
+    let upshift_ev = sample_event_for_search("42", "880044", 1_000, None);
+    assert!(
+        orch.process_feed_event(upshift_ev).await.is_empty(),
+        "per-search mode must NEVER escalate above master armed mode"
+    );
+
+    // Downshift search #42 to `open_instant` under master `fast_hold` -> allowed and opens tab!
+    let r_downshift = http
+        .post(format!("{ui_base}/api/searches/42/rules"))
+        .header("X-Magpie-UI-Token", &ui_tok)
+        .json(&json!({ "paused": false, "mode": "open_instant" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_downshift.status(), reqwest::StatusCode::OK);
+    let downshift_ev = sample_event_for_search("42", "880055", 1_000, None);
+    let downshift_reports = orch.process_feed_event(downshift_ev).await;
+    assert_eq!(downshift_reports.len(), 1);
+    assert_eq!(
+        downshift_reports[0].outcome,
+        magpie_v2::cdp::ExecutionOutcome::OpenedTab
+    );
+
     ui_srv.abort();
     cdp_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);

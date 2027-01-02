@@ -1237,6 +1237,11 @@ async fn post_run_doctor(
         }
     }
 
+    let observed_url = report
+        .facts
+        .iter()
+        .find(|(k, _)| k == "url" || k == "listing_url")
+        .map(|(_, v)| v.clone());
     let steps: Vec<Value> = report
         .steps
         .iter()
@@ -1256,6 +1261,7 @@ async fn post_run_doctor(
             "market": report.market,
             "hold_passed": report.hold_passed,
             "pay_passed": report.pay_passed,
+            "observed_url": observed_url,
             "steps": steps,
         })),
     )
@@ -1366,6 +1372,13 @@ const SETUP_HTML_TEMPLATE: &str = r##"<!doctype html>
   font-weight: 400;
   color: var(--muted);
 }
+.doctor-table-wrap {
+  margin-top: var(--space-1);
+  color: var(--ink);
+  font-weight: 400;
+}
+.step-pass { color: var(--accent); font-weight: 600; }
+.step-fail { color: var(--danger); font-weight: 600; }
 @media (max-width: 640px) {
   .saved-bar, .footer-bar { flex-direction: column; align-items: stretch; }
 }
@@ -1784,14 +1797,22 @@ document.getElementById("btn-doctor").addEventListener("click", async () => {
     box.appendChild(el("div", data.error || "Check failed."));
     return;
   }
-  box.className = data.hold_passed
-    ? "inline-feedback inline-feedback--ok show"
-    : "inline-feedback inline-feedback--err show";
-  box.appendChild(
-    el("div", `${data.market}: hold ${data.hold_passed ? "passed" : "failed"}, pay ${data.pay_passed ? "passed" : "failed"}`)
+  box.className = "inline-feedback show";
+  const summary = el(
+    "div",
+    `${data.market}: hold ${data.hold_passed ? "passed" : "failed"}, pay ${data.pay_passed ? "passed" : "failed"}`,
+    data.hold_passed ? "inline-feedback--ok" : "inline-feedback--err"
   );
+  box.appendChild(summary);
+  if (data.observed_url && !data.hold_passed) {
+    box.appendChild(el("div", `Page opened: ${data.observed_url}`, "meta-text"));
+  }
+  const fmtStepName = (id) => {
+    const clean = String(id || "").replace(/_/g, " ");
+    return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : "";
+  };
   if (Array.isArray(data.steps) && data.steps.length > 0) {
-    const wrap = el("div", "", "data-table-wrap");
+    const wrap = el("div", "", "data-table-wrap doctor-table-wrap");
     const tbl = el("table", "", "responsive-table");
     const thead = el("thead");
     const hr = el("tr");
@@ -1801,9 +1822,9 @@ document.getElementById("btn-doctor").addEventListener("click", async () => {
     const tbody = el("tbody");
     for (const s of data.steps) {
       const tr = el("tr");
-      const td1 = el("td", s.ok ? "Pass" : "Fail");
+      const td1 = el("td", s.ok ? "Pass" : "Fail", s.ok ? "step-pass" : "step-fail");
       td1.setAttribute("data-label", "Result");
-      const td2 = el("td", s.id);
+      const td2 = el("td", fmtStepName(s.id));
       td2.setAttribute("data-label", "Check");
       const td3 = el("td", s.detail);
       td3.setAttribute("data-label", "Detail");

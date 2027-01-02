@@ -717,6 +717,10 @@ impl Orchestrator {
                 return Err("Max checkout total cannot be lower than max item price.".to_string());
             }
         }
+        if rule.mode == Some(ExecutionMode::TurboAutoPay) && !self.config.purchase.enable_auto_submit
+        {
+            return Err("Auto pay requires enable_auto_submit to be enabled in config.".to_string());
+        }
 
         let mut rules_cfg = self
             .rules_config
@@ -1751,7 +1755,8 @@ impl Orchestrator {
         scratch: &mut MatchScratch,
     ) -> (Option<ExecutionReport>, bool) {
         let now = Utc::now();
-        let (mode, arm_epoch) = pinned_mode_epoch.unwrap_or_else(|| self.current_mode_and_epoch());
+        let (armed_mode, arm_epoch) =
+            pinned_mode_epoch.unwrap_or_else(|| self.current_mode_and_epoch());
         let limits = self.current_limits();
 
         // 1. Pre-compiled hot-path rule evaluation (< 50 µs) honoring live runtime limits
@@ -1773,7 +1778,7 @@ impl Orchestrator {
             is_pre_alert: item.is_pre_alert,
             detected_at,
         };
-        let (decision, eff_checkout_cap) = {
+        let (decision, eff_checkout_cap, search_mode) = {
             let rules_guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
             let d = rules_guard.evaluate_with_limits(
                 &match_input,
@@ -1784,7 +1789,13 @@ impl Orchestrator {
             );
             let cap = rules_guard
                 .effective_max_checkout_total_minor(&item.search_id, limits.max_checkout_total_minor);
-            (d, cap)
+            let sm = rules_guard.search_mode(&item.search_id);
+            (d, cap, sm)
+        };
+        let (mode, search_mode_exceeds_armed) = match search_mode {
+            Some(sm) if sm.privilege_rank() > armed_mode.privilege_rank() => (sm, true),
+            Some(sm) => (sm, false),
+            None => (armed_mode, false),
         };
         let matched_at_us = now_us();
 
@@ -1862,7 +1873,7 @@ impl Orchestrator {
         }
 
         // 4. Pre-execution guardrails (includes arm, epoch, panic, auth_error, AND 429 cooldown fail-closed!)
-        if let Some(stop) = self.stop_reason(mode, arm_epoch) {
+        if let Some(stop) = self.stop_reason(armed_mode, arm_epoch) {
             return (
                 self.record_pre_exec_skip(
                     &item_key,
@@ -1874,6 +1885,22 @@ impl Orchestrator {
                     received_at_us,
                     matched_at_us,
                     stop,
+                ),
+                true,
+            );
+        }
+        if search_mode_exceeds_armed {
+            return (
+                self.record_pre_exec_skip(
+                    &item_key,
+                    event_id,
+                    item,
+                    mode,
+                    transport,
+                    trace_id,
+                    received_at_us,
+                    matched_at_us,
+                    "search_mode_exceeds_armed_mode",
                 ),
                 true,
             );
@@ -2384,7 +2411,7 @@ impl ExecutionGuard for Orchestrator {
         } else if let Some(until) = ctrl.armed_until {
             if now > until {
                 Some("arm_window_expired")
-            } else if ctrl.mode != mode {
+            } else if mode.privilege_rank() > ctrl.mode.privilege_rank() {
                 Some("mode_changed")
             } else if mode == ExecutionMode::TurboAutoPay && !ctrl.pay_phrase_confirmed {
                 Some("pay_phrase_not_confirmed")
@@ -2447,7 +2474,7 @@ impl ExecutionGuard for Orchestrator {
         if !ctrl.armed || ctrl.armed_until.map(|u| now > u).unwrap_or(true) {
             return Err("not_armed");
         }
-        if ctrl.mode != mode {
+        if mode.privilege_rank() > ctrl.mode.privilege_rank() {
             return Err("mode_changed");
         }
         if mode == ExecutionMode::TurboAutoPay && !ctrl.pay_phrase_confirmed {
@@ -2530,7 +2557,7 @@ impl ExecutionGuard for Orchestrator {
         if !ctrl.armed || ctrl.armed_until.map(|u| now > u).unwrap_or(true) {
             return Err("not_armed".to_string());
         }
-        if ctrl.mode != mode {
+        if mode.privilege_rank() > ctrl.mode.privilege_rank() {
             return Err("mode_changed".to_string());
         }
         if mode == ExecutionMode::TurboAutoPay && !ctrl.pay_phrase_confirmed {

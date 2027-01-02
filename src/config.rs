@@ -275,6 +275,17 @@ impl ExecutionMode {
     pub fn requires_pay_doctor(self) -> bool {
         matches!(self, ExecutionMode::PromptedPay | ExecutionMode::TurboAutoPay)
     }
+
+    /// Monotonic privilege rank so a per-search mode override can safely downshift
+    /// (e.g. OpenInstant or FastHold under a PromptedPay window) but never escalate.
+    pub fn privilege_rank(self) -> u8 {
+        match self {
+            ExecutionMode::OpenInstant => 0,
+            ExecutionMode::FastHold => 1,
+            ExecutionMode::PromptedPay => 2,
+            ExecutionMode::TurboAutoPay => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
